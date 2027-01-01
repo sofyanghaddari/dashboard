@@ -3,6 +3,7 @@
 import { all } from './db.js';
 import { getSetting } from './settings.js';
 import { getWeather } from './weather.js';
+import { ymd, effectiveDate, effectiveNow } from './utils.js';
 
 // ─── HELPERS ─────────────────────────────────────────────────────────────────
 
@@ -292,7 +293,7 @@ async function _sendToSw(msg) {
 // Cancel SW-timers als taak al gedaan is vandaag
 async function _cancelDoneReminders() {
   const rides = await all('rides').catch(() => []);
-  if (rides.some(r => r.date === _today())) {
+  if (rides.some(r => ymd(effectiveDate(r.date)) === ymd(effectiveNow()))) {
     await _sendToSw({ type: 'CANCEL_INCOME_REMINDER' });
   }
   const hizbLog = await all('hizb_log').catch(() => []);

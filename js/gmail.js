@@ -123,6 +123,11 @@ function isOverdue(iso) {
   return d < today;
 }
 
+// Creditfactuur: geen betaalverzoek maar uitleg wat er met het bedrag gebeurt
+export const creditNote = (inv) => inv.status === 'betaald'
+  ? `Dit bedrag is verrekend met factuur ${inv.creditOfNumber || ''}. U hoeft niets te betalen.`
+  : `Dit bedrag betalen wij aan u terug. Deze creditfactuur hoort bij factuur ${inv.creditOfNumber || ''}.`;
+
 function fmtIBANEmail(iban) { return String(iban || '').replace(/\s/g, '').replace(/(.{4})/g, '$1 ').trim(); }
 
 // Alle regels + BTW per tarief (een ritten-factuur heeft meerdere regels)
@@ -141,6 +146,7 @@ function invoiceParts(inv, bedrijf = {}) {
 
 function defaultMessage(inv, bedrijf) {
   const client = inv.client || {};
+  if (inv.creditOf) return `Geachte ${client.name || 'relatie'},\n\nHierbij ontvangt u creditfactuur ${inv.number || ''} van ${money(inv.totalIncl)} bij factuur ${inv.creditOfNumber || ''}. ${creditNote(inv)}\n\nMet vriendelijke groet,\n${bedrijf.naam}`;
   return `Geachte ${client.name || 'relatie'},\n\nHierbij ontvangt u factuur ${inv.number || ''}${inv.kind === 'lessen' && inv.period ? ` voor de werkzaamheden in ${inv.period.toLowerCase()}` : ''} van ${money(inv.totalIncl)}. `
     + `Wij verzoeken u het bedrag ${isOverdue(inv.dueDate) ? 'zo snel mogelijk' : `vóór ${fmtDateLong(inv.dueDate)}`} over te maken. De betaalgegevens staan hieronder en in de bijgevoegde PDF.`
     + `\n\nMet vriendelijke groet,\n${bedrijf.naam}`;
@@ -155,13 +161,13 @@ function buildHtmlEmail(inv, bedrijf, options = {}) {
   const MUTED    = '#8a857f';
   const ACCENT   = bedrijf.accent ? `rgb(${bedrijf.accent.join(',')})` : '#7A5C20';
   const cell     = `padding:12px 18px;border-bottom:1px solid ${BORDER};font-size:14px;line-height:1.5`;
-  const label    = `${cell};color:${MUTED};white-space:nowrap`;
+  const label    = `${cell};color:${MUTED}`;
   const value    = `${cell};text-align:right`;
   const row      = (l, v, wrap = false) => `<tr><td style="${label}">${l}</td><td style="${value}${wrap ? '' : ';white-space:nowrap'}">${v}</td></tr>`;
-  const dueText  = overdue
+  const dueText  = inv.creditOf ? `Credit op factuur ${esc(inv.creditOfNumber || '')}` : overdue
     ? `<span style="color:#B3261E">Vervallen op ${esc(fmtDateLong(inv.dueDate))}</span>`
     : `Te betalen vóór ${esc(fmtDateLong(inv.dueDate))}`;
-  const preheader = `Factuur ${inv.number || ''} · ${money(inv.totalIncl)} · ${overdue ? 'vervallen op' : 'te betalen vóór'} ${fmtDateLong(inv.dueDate)}`;
+  const preheader = inv.creditOf ? `Creditfactuur ${inv.number || ''} · ${money(inv.totalIncl)}` : `Factuur ${inv.number || ''} · ${money(inv.totalIncl)} · ${overdue ? 'vervallen op' : 'te betalen vóór'} ${fmtDateLong(inv.dueDate)}`;
 
   const lineRows = lines.map(l => `
         <tr>
@@ -188,14 +194,14 @@ function buildHtmlEmail(inv, bedrijf, options = {}) {
              style="border:1px solid ${BORDER};border-radius:12px;border-collapse:separate;border-spacing:0;overflow:hidden;margin-bottom:20px">
         <tr>
           <td colspan="2" style="padding:20px 18px 18px;border-bottom:1px solid ${BORDER};background:#faf9f7">
-            <div style="font-size:11px;letter-spacing:1.2px;text-transform:uppercase;color:${ACCENT};font-weight:700">Factuur ${esc(inv.number || '')}</div>
+            <div style="font-size:11px;letter-spacing:1.2px;text-transform:uppercase;color:${ACCENT};font-weight:700">${inv.creditOf ? 'Creditfactuur' : 'Factuur'} ${esc(inv.number || '')}</div>
             <div style="font-size:28px;font-weight:700;margin:6px 0 2px;color:#1a1a1a">${esc(money(inv.totalIncl))}</div>
             <div style="font-size:13px;color:${MUTED}">${dueText}</div>
           </td>
         </tr>
         ${row('Aan', `<strong>${esc(client.name || '—')}</strong>`, true)}
         ${row('Factuurdatum', esc(fmtDate(inv.date)))}
-        ${row('Vervaldatum', esc(fmtDate(inv.dueDate)))}
+        ${inv.creditOf ? row('Credit op', esc(inv.creditOfNumber || '')) : row('Vervaldatum', esc(fmtDate(inv.dueDate)))}
         ${inv.period ? row('Periode', esc(inv.period)) : ''}
         ${inv.reference ? row('Kenmerk', esc(inv.reference), true) : ''}
         <tr><td colspan="2" style="padding:14px 18px 6px;font-size:11px;letter-spacing:1.2px;text-transform:uppercase;color:${MUTED};font-weight:700">Omschrijving</td></tr>
@@ -214,11 +220,11 @@ function buildHtmlEmail(inv, bedrijf, options = {}) {
              style="background:#faf9f7;border-radius:10px;margin-bottom:20px">
         <tr>
           <td style="padding:14px 18px;font-size:13px;color:#444;line-height:1.75">
-            ${overdue ? 'Graag zo snel mogelijk overmaken naar:' : `Maak het bedrag over vóór <strong>${esc(fmtDateLong(inv.dueDate))}</strong> naar:`}<br>
+            ${inv.creditOf ? esc(creditNote(inv)) : `${overdue ? 'Graag zo snel mogelijk overmaken naar:' : `Maak het bedrag over vóór <strong>${esc(fmtDateLong(inv.dueDate))}</strong> naar:`}<br>
             <strong>IBAN:</strong> ${esc(fmtIBANEmail(bedrijf.iban))}<br>
             ${bedrijf.bic ? `<strong>BIC:</strong> ${esc(bedrijf.bic)}<br>` : ''}
             <strong>T.n.v.:</strong> ${esc(bedrijf.naam)}<br>
-            <strong>O.v.v.:</strong> ${esc(inv.number || '—')}
+            <strong>O.v.v.:</strong> ${esc(inv.number || '—')}`}
           </td>
         </tr>${options.qrCid ? `
         <tr>
@@ -265,10 +271,10 @@ function buildTextEmail(inv, bedrijf, options = {}) {
     options.message || defaultMessage(inv, bedrijf),
     '',
     '----------------------------------------',
-    `Factuur:       ${inv.number || '—'}`,
+    `${inv.creditOf ? 'Creditfactuur:' : 'Factuur:      '} ${inv.number || '—'}`,
     `Aan:           ${client.name || '—'}`,
     `Factuurdatum:  ${fmtDate(inv.date)}`,
-    `Vervaldatum:   ${fmtDate(inv.dueDate)}`,
+    inv.creditOf ? `Credit op:     ${inv.creditOfNumber || ''}` : `Vervaldatum:   ${fmtDate(inv.dueDate)}`,
     ...(inv.period ? [`Periode:       ${inv.period}`] : []),
     ...(inv.reference ? [`Kenmerk:       ${inv.reference}`] : []),
     '',
@@ -280,11 +286,13 @@ function buildTextEmail(inv, bedrijf, options = {}) {
     ...(inv.vatNote ? [inv.vatNote] : []),
     '----------------------------------------',
     '',
-    overdue ? 'Graag zo snel mogelijk overmaken naar:' : `Maak het bedrag over vóór ${fmtDateLong(inv.dueDate)} naar:`,
-    `IBAN: ${fmtIBANEmail(bedrijf.iban)}`,
-    ...(bedrijf.bic ? [`BIC: ${bedrijf.bic}`] : []),
-    `T.n.v.: ${bedrijf.naam}`,
-    `O.v.v.: ${inv.number || '—'}`,
+    ...(inv.creditOf ? [creditNote(inv)] : [
+      overdue ? 'Graag zo snel mogelijk overmaken naar:' : `Maak het bedrag over vóór ${fmtDateLong(inv.dueDate)} naar:`,
+      `IBAN: ${fmtIBANEmail(bedrijf.iban)}`,
+      ...(bedrijf.bic ? [`BIC: ${bedrijf.bic}`] : []),
+      `T.n.v.: ${bedrijf.naam}`,
+      `O.v.v.: ${inv.number || '—'}`,
+    ]),
     '',
     'De factuur zit als PDF in de bijlage.',
     '',

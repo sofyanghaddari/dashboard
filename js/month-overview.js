@@ -1,19 +1,19 @@
 // ─── MAANDOVERZICHT ────────────────────────────────────────────────────────
 // Inkomen per maand + per jaar, met vergelijken. Staat in de Stats-tab.
-// Bronnen: Taxi = dagregistratie (store `rides`), Adab/Olijf = verkoopfacturen
-// (store `invoices`, op factuurdatum, incl. btw). Taxi-facturen worden bewust
-// NIET meegeteld: die ritten zitten al in de dagregistratie (geen dubbeltelling).
+// Bedragen zoals ontvangen: de dagregistratie per bron, plus verkoopfacturen op
+// factuurdatum (incl. btw). Zit er een factuur onder een dagregel, dan telt alleen de
+// factuur mee. Welke facturen meetellen bepaalt ledger.js, net als in Boekhouding.
 
-import { fmtMoney, ymd, effectiveDate, effectiveNow } from './utils.js';
+import { fmtMoney, ymd, effectiveNow } from './utils.js';
 import { getNumber } from './settings.js';
 import { initCountUps } from './animate.js';
+import { buildLedger, yearsWithData, chartKey, chartLabel, CHART_ORDER } from './ledger.js';
+import { openExport } from './export-sheet.js';
 
-const SOURCES = [
-  { key: 'taxi',  label: 'Taxi'  },
-  { key: 'adab',  label: 'Adab'  },
-  { key: 'olijf', label: 'Olijf' },
-];
-const INVOICE_SRC = { adab: 'adab', olijfolie: 'olijf' };
+// Bronnen in vaste volgorde; kleur via --ch-<key>
+const SOURCES = CHART_ORDER.map(key => ({ key, label: key === 'taxi' ? 'Niet uitgesplitst' : chartLabel(key) }));
+const c = (key) => `--c:var(--ch-${key})`;
+const mainColor = () => _src === 'alles' ? 'uber' : _src;
 
 // Sessie-state (blijft staan bij wisselen van tab, reset bij herstart)
 let _year = null;      // number | 'all'
@@ -38,34 +38,26 @@ const shortMoney = (n) => {
 // ── Data ─────────────────────────────────────────────────────────────────
 // Eén platte lijst van posten { day:'YYYY-MM-DD', src, amt, open } — alles
 // (maanden, jaren, zelfde-periode-vergelijking) wordt hieruit afgeleid.
-function buildEntries(rides, invoices) {
+function buildEntries(data) {
   const out = [];
-  for (const r of rides) {
-    if (!r?.date) continue;
-    const amt = Number(r.amount) || 0;
-    if (!amt) continue;
-    out.push({ day: ymd(effectiveDate(new Date(r.date))), src: 'taxi', amt, open: false });
-  }
-  for (const inv of invoices) {
-    const src = INVOICE_SRC[inv?.adminId];
-    if (!src || !inv.date) continue;
-    const amt = Number(inv.totalIncl) || 0;
-    if (!amt) continue;
-    out.push({ day: inv.date.slice(0, 10), src, amt, open: inv.status !== 'betaald' });
+  for (const y of yearsWithData(data)) {
+    const L = buildLedger(data, y);
+    for (const e of L.entries) if (!e.invoiced && e.amount) out.push({ day: e.day, src: chartKey(e.channel), amt: e.amount, open: false, drive: e.channel !== 'loon' && e.channel !== 'adab' });
+    for (const x of L.income) if (x.src === 'factuur') out.push({ day: x.date, src: chartKey(x.channel), amt: x.incl, open: x.status !== 'betaald', inv: x.record.id });
   }
   return out;
 }
 
 function aggregate(entries, src) {
-  const months = {};   // key → { total, bySrc, days:{day→amt}, open, count }
+  const months = {};   // key → { total, bySrc, days:{day→amt}, open, invoices }
   for (const e of entries) {
     if (src !== 'alles' && e.src !== src) continue;
     const k = e.day.slice(0, 7);
-    const m = months[k] ||= { total: 0, bySrc: { taxi: 0, adab: 0, olijf: 0 }, days: {}, open: 0, invoices: 0 };
+    const m = months[k] ||= { total: 0, bySrc: {}, days: {}, open: 0, inv: new Set() };
     m.total += e.amt;
-    m.bySrc[e.src] += e.amt;
-    if (e.src === 'taxi') m.days[e.day] = (m.days[e.day] || 0) + e.amt;
-    else { m.invoices++; if (e.open) m.open += e.amt; }
+    m.bySrc[e.src] = (m.bySrc[e.src] || 0) + e.amt;
+    if (e.inv) { m.inv.add(e.inv); if (e.open) m.open += e.amt; }
+    else if (e.drive) m.days[e.day] = (m.days[e.day] || 0) + e.amt;
   }
   return months;
 }
@@ -80,15 +72,9 @@ function lastYearKey(k)  { const [y, m] = k.split('-'); return `${Number(y) - 1}
 
 function monthStats(months, k) {
   const m = months[k];
-  if (!m) return { total: 0, days: 0, perDay: 0, best: null, open: 0, bySrc: { taxi: 0, adab: 0, olijf: 0 }, invoices: 0 };
-  const dayEntries = Object.entries(m.days);
-  const best = dayEntries.sort((a, b) => b[1] - a[1])[0] || null;
-  const taxiTotal = m.bySrc.taxi;
-  return {
-    total: m.total, days: dayEntries.length,
-    perDay: dayEntries.length ? taxiTotal / dayEntries.length : 0,
-    best, open: m.open, bySrc: m.bySrc, invoices: m.invoices,
-  };
+  if (!m) return { total: 0, days: 0, perDay: 0, best: null, open: 0, bySrc: {}, invoices: 0 };
+  const days = Object.entries(m.days), best = days.sort((a, b) => b[1] - a[1])[0] || null;
+  return { total: m.total, days: days.length, perDay: days.length ? days.reduce((s, d) => s + d[1], 0) / days.length : 0, best, open: m.open, bySrc: m.bySrc, invoices: m.inv.size };
 }
 
 // ── Kleine UI-helpers ────────────────────────────────────────────────────
@@ -107,16 +93,16 @@ function srcSplit(bySrc) {
   const tot = parts.reduce((s, p) => s + bySrc[p.key], 0) || 1;
   return `
     <div class="mo-split" aria-label="Verdeling per bron">
-      ${parts.map(p => `<span class="mo-split-seg src-${p.key}" style="width:${(bySrc[p.key] / tot * 100).toFixed(1)}%"></span>`).join('')}
+      ${parts.map(p => `<span class="mo-split-seg" style="${c(p.key)};width:${(bySrc[p.key] / tot * 100).toFixed(1)}%"></span>`).join('')}
     </div>
     <div class="mo-split-leg">
-      ${parts.map(p => `<span><i class="mo-dot src-${p.key}"></i>${p.label} <b>${fmtMoney(bySrc[p.key])}</b></span>`).join('')}
+      ${parts.map(p => `<span><i class="mo-dot" style="${c(p.key)}"></i>${p.label} <b>${fmtMoney(bySrc[p.key])}</b></span>`).join('')}
     </div>`;
 }
 
 // ── Render ───────────────────────────────────────────────────────────────
-export function mountMonthOverview(mount, { rides = [], invoices = [] } = {}) {
-  const entries = buildEntries(rides, invoices);
+export function mountMonthOverview(mount, data) {
+  const entries = buildEntries(data);
   const presentSrc = new Set(entries.map(e => e.src));
   if (_src !== 'alles' && !presentSrc.has(_src)) _src = 'alles';
 
@@ -134,7 +120,7 @@ export function mountMonthOverview(mount, { rides = [], invoices = [] } = {}) {
       <div class="mo-chips" role="group" aria-label="Bron">
         <button class="mo-chip ${_src === 'alles' ? 'active' : ''}" data-mo-src="alles">Alles</button>
         ${SOURCES.filter(s => presentSrc.has(s.key)).map(s =>
-          `<button class="mo-chip ${_src === s.key ? 'active' : ''}" data-mo-src="${s.key}"><i class="mo-dot src-${s.key}"></i>${s.label}</button>`).join('')}
+          `<button class="mo-chip ${_src === s.key ? 'active' : ''}" data-mo-src="${s.key}"><i class="mo-dot" style="${c(s.key)}"></i>${s.label}</button>`).join('')}
       </div>` : '';
 
     const yearChips = `
@@ -151,12 +137,12 @@ export function mountMonthOverview(mount, { rides = [], invoices = [] } = {}) {
       <div class="stats-card mo-card${animate ? ' mo-anim' : ''}">
         <div class="mo-head">
           <div class="stats-card-title" style="margin:0">Inkomen per maand</div>
-          <button class="mo-csv" data-mo-csv title="Exporteer als CSV">CSV ↓</button>
+          <button class="mo-csv" data-mo-csv>Exporteren</button>
         </div>
         ${yearChips}
         ${srcChips}
         ${body}
-        <p class="mo-foot">Taxi = je dagregistratie${presentSrc.size > 1 ? ' · facturen tellen op factuurdatum, incl. btw' : ''}.</p>
+        <p class="mo-foot">Bedragen zoals ontvangen, incl. btw.${entries.some(e => e.inv) ? ' Facturen tellen op factuurdatum.' : ''} Omzet zonder btw en winst staan in Boekhouding.</p>
       </div>`;
 
     bind(months);
@@ -192,7 +178,7 @@ export function mountMonthOverview(mount, { rides = [], invoices = [] } = {}) {
     });
     const cmp = mount.querySelector('[data-mo-cmp]');
     if (cmp) cmp.onchange = () => { _cmp = cmp.value; draw(); };
-    mount.querySelector('[data-mo-csv]').onclick = () => exportCsv(aggregate(entries, 'alles'), months);
+    mount.querySelector('[data-mo-csv]').onclick = () => openExport(_sel ? { kind: 'maand', year: Number(_sel.slice(0, 4)), index: Number(_sel.slice(5)) - 1 } : { kind: 'jaar', year: _year === 'all' ? curYear : _year });
   };
 
   draw(true);
@@ -210,7 +196,7 @@ function renderYear(months, entries, year, curYear, curKey, now) {
   const avg = active.length ? total / active.length : 0;
   const bestKey = active.slice().sort((a, b) => monthTotal(months, b) - monthTotal(months, a))[0];
   const taxiDays = shown.reduce((s, k) => s + Object.keys(months[k]?.days || {}).length, 0);
-  const taxiSum  = shown.reduce((s, k) => s + (months[k]?.bySrc.taxi || 0), 0);
+  const taxiSum  = shown.reduce((s, k) => s + Object.values(months[k]?.days || {}).reduce((a, b) => a + b, 0), 0);
 
   // Vergelijking met vorig jaar: lopend jaar → zelfde periode (t/m dezelfde datum)
   const prevYear = year - 1;
@@ -236,7 +222,7 @@ function renderYear(months, entries, year, curYear, curKey, now) {
     if (dayOfYear >= 14 && total > 0) prognose = total / dayOfYear * daysInYear;
   }
 
-  const goal = (_src === 'alles' || _src === 'taxi') ? getNumber('monthlyIncomeGoal') : 0;
+  const goal = _src === 'alles' ? getNumber('monthlyIncomeGoal') : 0;
   const goalHits = goal > 0 ? active.filter(k => monthTotal(months, k) >= goal).length : 0;
 
   if (!total && !prevTotal) {
@@ -259,8 +245,8 @@ function renderYear(months, entries, year, curYear, curKey, now) {
           const m = months[k];
           const v = vals[i];
           const segs = (_src === 'alles' && m)
-            ? SOURCES.filter(s => m.bySrc[s.key] > 0).map(s => `<span class="mo-seg src-${s.key}" style="flex:${m.bySrc[s.key]}"></span>`).join('')
-            : `<span class="mo-seg src-${_src === 'alles' ? 'taxi' : _src}" style="flex:1"></span>`;
+            ? SOURCES.filter(s => m.bySrc[s.key] > 0).map(s => `<span class="mo-seg" style="${c(s.key)};flex:${m.bySrc[s.key]}"></span>`).join('')
+            : `<span class="mo-seg" style="${c(mainColor())};flex:1"></span>`;
           return `
             <div class="mo-bar-col${colCls(k, i)}" data-mo-month="${k}" style="--i:${i}" title="${monthName(k, { month: 'long', year: 'numeric' })}">
               ${showPrev && prevVals[i] > 0 ? `<div class="mo-ghost" style="height:${(prevVals[i] / max * 100).toFixed(1)}%"></div>` : ''}
@@ -275,8 +261,8 @@ function renderYear(months, entries, year, curYear, curKey, now) {
     </div>
     <div class="mo-legend">
       ${_src === 'alles' && SOURCES.filter(s => shown.some(k => months[k]?.bySrc[s.key] > 0)).length > 1
-        ? SOURCES.filter(s => shown.some(k => months[k]?.bySrc[s.key] > 0)).map(s => `<span><i class="mo-dot src-${s.key}"></i>${s.label}</span>`).join('')
-        : `<span><i class="mo-dot src-${_src === 'alles' ? 'taxi' : _src}"></i>${year}</span>`}
+        ? SOURCES.filter(s => shown.some(k => months[k]?.bySrc[s.key] > 0)).map(s => `<span><i class="mo-dot" style="${c(s.key)}"></i>${s.label}</span>`).join('')
+        : `<span><i class="mo-dot" style="${c(SOURCES.find(s => shown.some(k => months[k]?.bySrc[s.key] > 0))?.key || mainColor())}"></i>${year}</span>`}
       ${showPrev ? `<span><i class="mo-dot ghost"></i>${prevYear}</span>` : ''}
       ${goal > 0 && goalPct <= 100 ? `<span><i class="mo-dot goal"></i>Maanddoel</span>` : ''}
     </div>`;
@@ -352,7 +338,7 @@ function monthDetail(months, k, curKey, atPos = null) {
   const y = atPos ? atPos.y : monthTotal(months, yk);
   const ySuffix = atPos ? ' (t/m zelfde dag)' : '';
   const options = Object.keys(months).filter(x => x !== k && months[x].total > 0).sort().reverse();
-  const c = _cmp && months[_cmp] ? monthStats(months, _cmp) : null;
+  const cmp = _cmp && months[_cmp] ? monthStats(months, _cmp) : null;
 
   const row = (lbl, val) => `<div class="mo-kv"><span>${lbl}</span><b>${val}</b></div>`;
   return `
@@ -373,7 +359,7 @@ function monthDetail(months, k, curKey, atPos = null) {
           ${options.map(o => `<option value="${o}" ${o === _cmp ? 'selected' : ''}>${monthName(o, { month: 'long', year: 'numeric' })}</option>`).join('')}
         </select>
       </label>` : ''}
-      ${c ? compareTable(k, s, _cmp, c) : ''}
+      ${cmp ? compareTable(k, s, _cmp, cmp) : ''}
     </div>`;
 }
 
@@ -425,7 +411,7 @@ function renderAllYears(months, entries, years, curYear, now) {
       <div class="mo-plot">
         ${data.map((d, i) => `
           <div class="mo-bar-col${d.y === curYear ? ' current' : ''}" data-mo-goyear="${d.y}" style="--i:${i}" title="${d.y}">
-            ${d.total > 0 ? `<div class="mo-bar" style="height:${Math.max(2, d.total / max * 100).toFixed(1)}%"><span class="mo-seg src-${_src === 'alles' ? 'taxi' : _src}" style="flex:1"></span></div>` : ''}
+            ${d.total > 0 ? `<div class="mo-bar" style="height:${Math.max(2, d.total / max * 100).toFixed(1)}%"><span class="mo-seg" style="${c(mainColor())};flex:1"></span></div>` : ''}
           </div>`).join('')}
       </div>
       <div class="mo-lbls">
@@ -449,32 +435,3 @@ function renderAllYears(months, entries, years, curYear, now) {
       }).join('')}
     </div>`;
 }
-
-// ── CSV ──────────────────────────────────────────────────────────────────
-function exportCsv(allMonths) {
-  const keys = Object.keys(allMonths).sort();
-  if (!keys.length) return;
-  const n = (v) => (Math.round(v * 100) / 100).toFixed(2).replace('.', ',');
-  const rows = ['sep=;', ['maand', 'taxi', 'adab', 'olijf', 'totaal', 'rijdagen', 'nog_open'].join(';')];
-  let year = null, yt = { taxi: 0, adab: 0, olijf: 0, total: 0, days: 0, open: 0 };
-  const flushYear = () => {
-    if (year == null) return;
-    rows.push([`Totaal ${year}`, n(yt.taxi), n(yt.adab), n(yt.olijf), n(yt.total), yt.days, n(yt.open)].join(';'));
-    yt = { taxi: 0, adab: 0, olijf: 0, total: 0, days: 0, open: 0 };
-  };
-  for (const k of keys) {
-    const y = k.slice(0, 4);
-    if (y !== year) { flushYear(); year = y; }
-    const m = allMonths[k];
-    const days = Object.keys(m.days).length;
-    rows.push([k, n(m.bySrc.taxi), n(m.bySrc.adab), n(m.bySrc.olijf), n(m.total), days, n(m.open)].join(';'));
-    yt.taxi += m.bySrc.taxi; yt.adab += m.bySrc.adab; yt.olijf += m.bySrc.olijf;
-    yt.total += m.total; yt.days += days; yt.open += m.open;
-  }
-  flushYear();
-  const blob = new Blob(['﻿' + rows.join('\r\n')], { type: 'text/csv;charset=utf-8' });
-  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: `inkomen-per-maand-${ymd(new Date())}.csv` });
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-}
-

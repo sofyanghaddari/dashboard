@@ -70,6 +70,41 @@ export function openModal(title, bodyHTML, onSubmit) {
   return close;
 }
 
+// Vrij in te delen venster (geen vast formulier). `guard` mag sluiten tegenhouden:
+// geeft hij (async) false terug, dan blijft het venster open.
+export function openSheet({ title, sub = '', html, foot = '', cls = '', guard = null, onClose = null }) {
+  const back = document.activeElement;
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.innerHTML = `
+    <div class="modal bx-sheet ${cls}" role="dialog" aria-modal="true" aria-label="${escapeHTML(title)}" tabindex="-1">
+      <button type="button" class="modal-close" aria-label="Sluiten">×</button>
+      <h2 class="bx-sheet-title">${escapeHTML(title)}</h2>
+      ${sub ? `<p class="bx-sheet-sub">${sub}</p>` : ''}
+      <div class="bx-sheet-body">${html}</div>
+      ${foot ? `<div class="bx-sheet-foot">${foot}</div>` : ''}
+    </div>`;
+  document.body.appendChild(backdrop);
+  const root = backdrop.querySelector('.modal');
+  const close = () => dismissBackdrop(backdrop, () => { document.removeEventListener('keydown', onKey); back?.focus?.({ preventScroll: true }); onClose?.(); });
+  const tryClose = async () => { if (!guard || await guard() !== false) close(); };
+  // Alleen het bovenste venster reageert op Escape
+  const onKey = (e) => { if (e.key === 'Escape' && [...document.querySelectorAll('.modal-backdrop')].pop() === backdrop) tryClose(); };
+  document.addEventListener('keydown', onKey);
+  root.querySelector('.modal-close').onclick = tryClose;
+  backdrop.addEventListener('click', (e) => { if (e.target === backdrop) tryClose(); });
+  root.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return;
+    const items = [...root.querySelectorAll(FOCUSABLE)].filter(el => el.offsetParent);
+    if (!items.length) return;
+    const first = items[0], last = items[items.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
+  root.focus({ preventScroll: true });
+  return { root, close, tryClose, $: (q) => root.querySelector(q), $$: (q) => [...root.querySelectorAll(q)] };
+}
+
 export function confirmModal(message, { title = 'Bevestigen', confirmLabel = 'Doorgaan', danger = false } = {}) {
   return new Promise((resolve) => {
     const backdrop = document.createElement('div');

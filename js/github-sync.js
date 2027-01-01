@@ -1,5 +1,5 @@
 // Auto-backup naar GitHub Gist met versie-historie, multi-gist en restore.
-import { all, put, clear, STORE_NAMES } from './db.js';
+import { all, put, putRaw, delRaw, clear, STORE_NAMES } from './db.js';
 import { getSetting, setSetting, removeSetting } from './settings.js';
 import { encrypt, decrypt, isEncrypted } from './crypto.js';
 
@@ -255,26 +255,59 @@ export async function syncDown(specificFile = LATEST_FILE) {
   setSetting('lastGhSync', new Date().toISOString());
 }
 
-// Slim mergen: combineert local + remote, nieuwste wint per record
+const TOMBSTONE_MAX_AGE = 400 * 24 * 3600 * 1000;
+
+// Voeg lokale en remote verwijder-markeringen samen → Map("store:key" → ts)
+async function mergeDeletions(remoteList) {
+  const local = await all('deletions');
+  const map = new Map(local.map(d => [d.id, Number(d.ts || 0)]));
+  for (const d of Array.isArray(remoteList) ? remoteList : []) {
+    if (!d?.id) continue;
+    if (Number(d.ts || 0) > (map.get(d.id) || 0)) {
+      map.set(d.id, Number(d.ts));
+      await putRaw('deletions', d);
+    }
+  }
+  // Oude markeringen opruimen zodat de backup niet eindeloos groeit
+  for (const [id, ts] of map) {
+    if (Date.now() - ts > TOMBSTONE_MAX_AGE) { await delRaw('deletions', id); map.delete(id); }
+  }
+  return map;
+}
+
+// Slim mergen: combineert local + remote, nieuwste wint per record.
+// Verwijderde items blijven verwijderd, tenzij ze ná het verwijderen zijn aangepast.
 export async function syncMerge() {
   const data = await fetchPayload();
   let added = 0, updated = 0, kept = 0;
+  const gone = await mergeDeletions(data.deletions);
+  const isGone = (store, k, item) => {
+    const ts = gone.get(`${store}:${k}`);
+    return ts != null && ts >= Number(item._updatedAt || 0);
+  };
 
   for (const s of STORES) {
-    if (!Array.isArray(data[s])) continue;
+    if (s === 'deletions') continue;
     const local = await all(s);
     const localByKey = new Map();
     const key = getKeyField(s);
-    local.forEach(item => localByKey.set(item[key], item));
+    for (const item of local) {
+      if (isGone(s, item[key], item)) { await delRaw(s, item[key]); updated++; }
+      else localByKey.set(item[key], item);
+    }
+    if (!Array.isArray(data[s])) continue;
 
     for (const remote of data[s]) {
       const k = remote[key];
+      if (isGone(s, k, remote)) continue;
       const localItem = localByKey.get(k);
       if (!localItem) {
-        await put(s, remote); added++;
+        await putRaw(s, remote); added++;
       } else {
         const winner = pickWinner(s, localItem, remote);
-        if (winner !== localItem) { await put(s, winner); updated++; }
+        // Gelijke tijdstempel = zelfde versie → niet onnodig herschrijven
+        const same = Number(localItem._updatedAt || 0) > 0 && localItem._updatedAt === remote._updatedAt;
+        if (winner !== localItem && !same) { await putRaw(s, winner); updated++; }
         else kept++;
         localByKey.delete(k);
       }

@@ -259,10 +259,9 @@ function skyConfettiBurst(container) {
 }
 
 export async function render(container) {
-  const [rides, hizb, todos, cards, goals, habits, habitLog, taxiExpenses] = await Promise.all([
+  const [rides, hizb, todos, cards, goals, habits, habitLog] = await Promise.all([
     all('rides'), all('hizb_log'), all('todos'), all('cards'), all('goals'),
     all('habits').catch(() => []), all('habit_log').catch(() => []),
-    all('taxi_expenses').catch(() => []),
   ]);
   const now = effectiveNow(); // Dag begint om DAY_CUTOFF_HOUR, niet om 00:00
   const today = ymd(now);
@@ -276,13 +275,6 @@ export async function render(container) {
   const monthlyGoal = getNumber('monthlyIncomeGoal');
   const goalPct      = dailyGoal > 0 ? Math.min(100, Math.round(todayIncome / dailyGoal * 100)) : 0;
 
-  // Netto vandaag via IndexedDB taxi_expenses (eenmalige kosten tellen niet mee als vaste last)
-  const dailyCost = taxiExpenses.reduce((s, e) => {
-    const a = Number(e.amount) || 0;
-    if (e.frequency === 'eenmalig') return s;
-    return s + (e.frequency === 'weekly' ? a * (52 / 12) : a);
-  }, 0) / 30;
-  const nettoToday = todayIncome - dailyCost;
   const monthGoalPct = monthlyGoal > 0 ? Math.min(100, Math.round(monthIncome / monthlyGoal * 100)) : 0;
 
   const daysInMonth   = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
@@ -419,7 +411,7 @@ export async function render(container) {
 
     <!-- QUICK ACTIONS -->
     <div class="quick-actions">
-      <button class="quick-action-btn" data-tab="taxi">
+      <button class="quick-action-btn" data-income>
         <div class="quick-action-icon">${icon('money')}</div>
         <div class="quick-action-label">Inkomen<span class="quick-action-sub">Vandaag noteren</span></div>
       </button>
@@ -566,6 +558,8 @@ export async function render(container) {
   container.querySelector('#open-calendar').onclick = () => window.openCalendar && window.openCalendar();
   container.querySelector('#open-yr').onclick = () => window.openYearReview && window.openYearReview();
 
+  const incomeBtn = container.querySelector('[data-income]');
+  if (incomeBtn) incomeBtn.onclick = async () => (await import('../day-sheet.js')).openDaySheet(undefined, { onSaved: () => render(container) });
   container.querySelectorAll('[data-tab]').forEach(btn => {
     btn.onclick = () => {
       const val = btn.dataset.tab;

@@ -1,4 +1,5 @@
 import { openDB, onWrite, onStorageError, all } from './db.js';
+import { ymd } from './utils.js';
 import { icon } from './icons.js';
 import { err as toastErr, info as toastInfo } from './components/toast.js';
 import { initRealtimeSync, scheduleAutoPush } from './auto-realtime-sync.js';
@@ -11,7 +12,6 @@ import { bindRipple } from './animate.js';
 import { revealView } from './motion.js';
 import { autoHaptic } from './haptic.js';
 import { initSwipeBack } from './gestures.js';
-import { exportMonthPDF } from './pdf-export.js';
 import { updateBadge } from './app-badge.js';
 import { openCalendar } from './components/calendar.js';
 import { openYearReview } from './components/year-review.js';
@@ -113,15 +113,15 @@ async function bootApp() {
     import('./push.js').then(m => m.refreshPushConfig()).catch(() => {});
     updateBadge();
     setInterval(updateBadge, 5 * 60 * 1000);
-    // Auto-PDF op de 1e van de maand
-    const todayStr = new Date().toISOString().slice(0,10);
-    if (localStorage.getItem('autoPdf') === '1' && new Date().getDate() === 1) {
-      const last = localStorage.getItem('lastAutoPdf');
-      if (last !== todayStr.slice(0,7)) {
-        localStorage.setItem('lastAutoPdf', todayStr.slice(0,7));
-        const prev = new Date(); prev.setMonth(prev.getMonth() - 1);
-        setTimeout(() => exportMonthPDF(prev), 2000);
-      }
+    // Begin van de maand: het rapport van vorige maand klaarzetten (delen vraagt altijd een tik)
+    const thisMonth = ymd().slice(0, 7);
+    if (localStorage.getItem('autoPdf') === '1' && new Date().getDate() <= 7 && localStorage.getItem('lastAutoPdf') !== thisMonth) {
+      setTimeout(async () => {
+        if (document.querySelector('.modal-backdrop')) return;   // volgende keer opnieuw
+        localStorage.setItem('lastAutoPdf', thisMonth);
+        const now = new Date(), prev = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+        (await import('./export-sheet.js')).openExport({ kind: 'maand', year: prev.getFullYear(), index: prev.getMonth(), format: 'pdf' });
+      }, 2000);
     }
     if (navigator.storage && navigator.storage.persist) {
       navigator.storage.persisted().then(p => { if (!p) navigator.storage.persist(); });
@@ -168,7 +168,11 @@ async function bootApp() {
     let _swRefreshing = false;
     // Zodra de controller wisselt (nieuwe SW actief) → direct herladen
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!_swRefreshing) { _swRefreshing = true; window.location.reload(); }
+      if (_swRefreshing) return;
+      _swRefreshing = true;
+      // Staat er een invoerscherm open? Dan eerst laten afmaken, anders is de invoer weg
+      const reload = () => document.querySelector('.modal-backdrop') ? setTimeout(reload, 1500) : window.location.reload();
+      reload();
     });
 
     navigator.serviceWorker.register('./service-worker.js').then(reg => {

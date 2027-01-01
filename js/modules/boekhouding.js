@@ -1,126 +1,30 @@
+// Boekhouding: het raamwerk (jaar, tabs, export) plus facturen en klanten.
+// De rekenschermen staan in ../books-views.js, het rekenwerk in ../ledger.js.
 import { all, put, del, add } from '../db.js';
 import { icon } from '../icons.js';
-import { uid, fmtMoney, parseAmount, escapeHTML, ymd } from '../utils.js';
+import { uid, fmtMoney, fmtNum, parseAmount, amountInput, escapeHTML, ymd, round2 } from '../utils.js';
 import { ok, err } from '../components/toast.js';
+import { confirmModal } from '../components/modal.js';
 import { parseInvoiceText } from '../invoice-nlp.js';
 import { invoiceEpcPayload, qrModules, qrSvg } from '../sepa-qr.js';
+import { ADMINS, VAT_NOTES } from '../company.js';
+import { fmtMoneyPDF, pdfText, newPdf, drawCompanyLogo, shareFile } from '../pdf-kit.js';
+import { calcVat, vatBreakdown, invoiceStatus, yearOf, CHANNELS, channel, chartKey, buildLedger } from '../ledger.js';
+import { loadBooks } from '../books-data.js';
+import { openExport } from '../export-sheet.js';
+import { viewOverview, viewIncome, viewCosts, viewVat, viewProfit, viewKm, setCostFilter, resetViews } from '../books-views.js';
 
 function gmailConfigured() { return !!localStorage.getItem('gmailClientId'); }
-function fmtMoneyPDF(n) {
-  const v = isFinite(n) ? Math.round(+n * 100) / 100 : 0;
-  const [int, dec] = Math.abs(v).toFixed(2).split('.');
-  return `€ ${v < 0 ? '-' : ''}${int.replace(/\B(?=(\d{3})+(?!\d))/g, '.')},${dec}`;
-}
-
-// jsPDF-standaardfonts kennen alleen WinAnsi (Latin-1 + €, “”, –, …). Alles daarbuiten
-// werd onleesbaar ("Şahin" → "^ahin", emoji/pijlen → rommel). Daarom: letters met
-// accent terug naar de basisletter, bekende tekens vervangen, de rest weglaten.
-const _WIN_EXTRA = '€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ';
-const _PDF_MAP = {
-  '→': '->', '←': '<-', '⇒': '=>', '↔': '<->', '➔': '->', '≈': '~', '✓': 'v', '✔': 'v',
-  '−': '-', '‐': '-', '‑': '-', ' ': ' ', ' ': ' ', '​': '', '\t': ' ',
-  'ı': 'i', 'ł': 'l', 'Ł': 'L', 'đ': 'd', 'Đ': 'D', 'ħ': 'h', 'ŀ': 'l',
-};
-function pdfText(s) {
-  return String(s ?? '').replace(/\r/g, '').replace(/[^\n\x20-\x7E\xA0-\xFF]/g, ch => {
-    if (_WIN_EXTRA.includes(ch)) return ch;
-    if (_PDF_MAP[ch] != null) return _PDF_MAP[ch];
-    const base = ch.normalize('NFD').replace(/[̀-ͯ]/g, '');
-    return base !== ch && /^[\x20-\x7E\xA0-\xFF]+$/.test(base) ? base : '';
-  }).replace(/ {2,}/g, ' ');
-}
-
-// BTW per tarief: [tarief, bedrag excl., btw] — verplicht per tarief op de factuur
-function vatBreakdown(lines) {
-  const r2 = v => Math.round(v * 100) / 100;
-  const map = new Map();
-  for (const l of lines) {
-    const rate = Number(l.vatRate ?? 0);
-    const excl = Number(l.amountExcl ?? 0);
-    const vat  = Number(l.vatAmount ?? ((l.amountIncl ?? 0) - excl));
-    const cur  = map.get(rate) || [0, 0];
-    map.set(rate, [cur[0] + excl, cur[1] + vat]);
-  }
-  return [...map].map(([rate, [excl, vat]]) => [rate, r2(excl), r2(vat)]).sort((a, b) => b[0] - a[0]);
-}
-
 // Escape-toets sluit het bovenste boekhouding-modal (eenmalig geregistreerd).
 if (!window._bkEscapeRegistered) {
   window._bkEscapeRegistered = true;
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
     const backdrop = [...document.querySelectorAll('.modal-backdrop')].pop();
-    if (backdrop) { e.preventDefault(); backdrop.remove(); }
+    // Nieuwe vensters (.bx-sheet) en bevestigingen regelen Escape zelf
+    if (backdrop && !backdrop.querySelector('.bx-sheet, .confirm-modal')) { e.preventDefault(); backdrop.remove(); }
   });
 }
-
-// ─── ADMINISTRATIES ──────────────────────────────────────────────────────────
-const ADMINS = {
-  taxi: {
-    id:          'taxi',
-    icon:        'taxi',
-    label:       'Taxi',
-    naam:        'Woosh-Amsterdam',
-    adres:       'Jephtastraat 28',
-    postcode:    '1055JV Amsterdam',
-    btw:         'NL003042226B35',
-    kvk:         '77755170',
-    iban:        'NL67INGB0660701413',
-    bic:         'INGBNL2A',
-    termijn:     30,
-    prefix:      'WOOSH',
-    defaultVat:  9,
-    defaultDesc: 'Vervoersdienst',
-    tagline:     'Taxivervoer Amsterdam',
-    logoGlyph:   'taxi',
-  },
-  olijfolie: {
-    id:          'olijfolie',
-    icon:        'leaf',
-    label:       'Olijf',
-    naam:        'Sofyan Ghaddari',
-    adres:       'Jephtastraat 28',
-    postcode:    '1055JV Amsterdam',
-    btw:         'NL003042226B35',
-    kvk:         '77755170',
-    iban:        'NL67INGB0660701413',
-    bic:         'INGBNL2A',
-    termijn:     14,
-    prefix:      'OLIE',
-    defaultVat:  21,
-    defaultDesc: 'Levering olijfolie',
-    tagline:     'Premium olijfolie',
-    logoGlyph:   'leaf',
-  },
-  adab: {
-    id:          'adab',
-    icon:        'ball',
-    label:       'Adab',
-    naam:        'Woosh-Amsterdam',
-    adres:       'Jephtastraat 28',
-    postcode:    '1055JV Amsterdam',
-    btw:         'NL003042226B35',
-    kvk:         '77755170',
-    iban:        'NL67INGB0660701413',
-    bic:         'INGBNL2A',
-    termijn:     14,
-    prefix:      'ADAB',
-    defaultVat:  0,
-    defaultDesc: 'TSO (tussenschoolse opvang) IBS Elif Zaandam',
-    tagline:     'Sportactiviteiten basisonderwijs',
-    logoGlyph:   'ball',
-    accent:      [31, 122, 99],   // sportief diepgroen i.p.v. taupe
-    lessons:     true,            // factuur = één regel: omschrijving + uren × tarief
-  },
-};
-
-// Btw-vrijstellingstekst die op een 0%-factuur moet staan (wettelijk verplicht)
-const VAT_NOTES = {
-  art11:     'Btw vrijgesteld op grond van artikel 11 Wet op de omzetbelasting 1968.',
-  kor:       'Vrijgesteld van btw op grond van de kleineondernemersregeling (KOR).',
-  onderwijs: 'Btw vrijgesteld op grond van art. 11 lid 1 sub o Wet OB 1968 (onderwijs).',
-  verlegd:   'Btw verlegd.',
-};
 
 function fmtHours(n) {
   return (Number(n) || 0).toLocaleString('nl-NL', { maximumFractionDigits: 2 });
@@ -141,65 +45,14 @@ function getAdmin(container) {
 
 const OWNER_EMAIL = 'sofyanghaddari@gmail.com';
 
-// ─── FISCALE CONSTANTEN 2025 ─────────────────────────────────────────────────
-const KM_VERGOEDING = 0.23;   // €0,23 per zakelijke km (2025 en 2026)
-
-// ─── FISCALE CIJFERS PER JAAR (schatting W&V) ────────────────────────────────
-// Box 1 kent sinds 2025 drie schijven (onder AOW-leeftijd). Zelfstandigenaftrek daalt
-// hard: 2025 € 2.470 → 2026 € 1.200 → 2027 € 900. Onbekend jaar → dichtstbijzijnde jaar.
-const FISCAAL = {
-  2025: { zelfst: 2470, mkb: 0.127, schijven: [[38441, 0.3582], [76817, 0.3748], [Infinity, 0.495]] },
-  2026: { zelfst: 1200, mkb: 0.127, schijven: [[38883, 0.3575], [78426, 0.3756], [Infinity, 0.495]] },
-};
-function fiscaal(year) {
-  const yrs = Object.keys(FISCAAL).map(Number).sort((a, b) => a - b);
-  const y = yrs.includes(year) ? year : (year < yrs[0] ? yrs[0] : yrs[yrs.length - 1]);
-  return { year: y, ...FISCAAL[y] };
-}
-function box1Tax(income, schijven) {
-  let tax = 0, prev = 0;
-  for (const [grens, tarief] of schijven) {
-    if (income <= prev) break;
-    tax += (Math.min(income, grens) - prev) * tarief;
-    prev = grens;
-  }
-  return tax;
-}
-
-// ─── KOSTENCATEGORIEËN ───────────────────────────────────────────────────────
-const CATS = [
-  { id: 'brandstof',   label: 'Brandstof',            icon: 'fuel' },
-  { id: 'onderhoud',   label: 'Onderhoud & reparatie', icon: 'wrench' },
-  { id: 'verzekering', label: 'Verzekering',           icon: 'shield' },
-  { id: 'lease',       label: 'Lease / financiering',  icon: 'car' },
-  { id: 'licentie',    label: 'Vergunning & licentie', icon: 'doc' },
-  { id: 'telefoon',    label: 'Telefoon & data',       icon: 'phone' },
-  { id: 'software',    label: 'Software & apps',       icon: 'laptop' },
-  { id: 'accountant',  label: 'Accountant & advies',   icon: 'stats' },
-  { id: 'overig',      label: 'Overige kosten',        icon: 'box' },
-];
-
 // ─── HELPERS ─────────────────────────────────────────────────────────────────
 
-function computeStatus(inv) {
-  if (inv.status === 'betaald') return 'betaald';
-  if (inv.dueDate && inv.dueDate < ymd()) return 'te-laat';
-  return 'open';
-}
+const computeStatus = (inv) => inv.creditOf || inv.creditedBy ? (inv.status === 'betaald' ? 'verrekend' : invoiceStatus(inv)) : invoiceStatus(inv);
 
 function statusLabel(s) {
-  return s === 'betaald' ? 'Betaald' : s === 'te-laat' ? 'Vervallen' : 'Open';
+  return s === 'betaald' ? 'Betaald' : s === 'verrekend' ? 'Verrekend' : s === 'te-laat' ? 'Vervallen' : 'Open';
 }
 
-function calcVat(amount, vatRate, isIncl) {
-  const r2 = v => Math.round(v * 100) / 100;
-  if (isIncl) {
-    const excl = r2(amount / (1 + vatRate / 100));
-    return { amountExcl: excl, vatAmount: r2(amount - excl), amountIncl: r2(amount) };
-  }
-  const vat = r2(amount * (vatRate / 100));
-  return { amountExcl: r2(amount), vatAmount: vat, amountIncl: r2(amount + vat) };
-}
 
 function fmtDateLong(iso) {
   if (!iso) return '—';
@@ -219,33 +72,16 @@ function addDays(dateStr, days) {
 
 function fmtIBAN(iban) { return iban.replace(/(.{4})/g, '$1 ').trim(); }
 
-function getYear(dateStr)  { return dateStr ? parseInt(dateStr.slice(0, 4)) : 0; }
-function getMonth(dateStr) { return dateStr ? parseInt(dateStr.slice(5, 7)) - 1 : -1; }
-function getQuarter(dateStr) { return Math.floor(getMonth(dateStr) / 3); }
-
-function quarterLabel(q, y) { return `Q${q + 1} ${y}`; }
-
-function quarterDates(q, y) {
-  const start = `${y}-${String(q * 3 + 1).padStart(2, '0')}-01`;
-  const endMonth = q * 3 + 3;
-  const lastDay = new Date(y, endMonth, 0).getDate();
-  const end = `${y}-${String(endMonth).padStart(2, '0')}-${lastDay}`;
-  return { start, end };
+// Waar hoort deze taxifactuur in het inkomensoverzicht? Uber/Bolt/loondienst kennen geen eigen facturen.
+function channelOptions(current = 'factuur') {
+  return [['factuur', channel('factuur').label], ...CHANNELS.filter(c => !['uber', 'bolt', 'loon', 'cash'].includes(c.id)).map(c => [c.id, c.label])]
+    .map(([id, l]) => `<option value="${id}" ${id === (current || 'factuur') ? 'selected' : ''}>${escapeHTML(l)}</option>`).join('');
 }
 
-function inQuarter(dateStr, q, y) {
-  if (!dateStr) return false;
-  const { start, end } = quarterDates(q, y);
-  return dateStr >= start && dateStr <= end;
-}
-
-function inYear(dateStr, y) {
-  return dateStr && getYear(dateStr) === y;
-}
-
-async function nextInvoiceNumber(bedrijf) {
+// Doorlopende nummering per administratie en per jaar van de factuurdatum
+async function nextInvoiceNumber(bedrijf, date = ymd()) {
   const invoices = await all('invoices');
-  const year    = new Date().getFullYear();
+  const year    = yearOf(date);
   const prefix  = bedrijf.prefix || 'WOOSH';
   const pattern = `${prefix}-${year}-`;
   const nums = invoices
@@ -262,9 +98,6 @@ function cleanInv(inv) {
   return clean;
 }
 
-function catInfo(id) {
-  return CATS.find(c => c.id === id) || CATS[CATS.length - 1];
-}
 
 function animateKPIs(root) {
   if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
@@ -291,252 +124,87 @@ function animateKPIs(root) {
   });
 }
 
-function exportCSV(rows, filename) {
-  if (!rows.length) { err('Geen data om te exporteren'); return; }
-  const headers = Object.keys(rows[0]);
-  const csv = [
-    'sep=;',           // Excel-hint: puntkomma als scheidingsteken
-    headers.join(';'),
-    ...rows.map(r => headers.map(h => `"${String(r[h] ?? '').replace(/"/g, '""')}"`).join(';')),
-  ].join('\r\n');
-  const a = Object.assign(document.createElement('a'), {
-    href: URL.createObjectURL(new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' })),
-    download: filename,
-  });
-  a.click();
-  URL.revokeObjectURL(a.href);
-  ok(`${filename} gedownload ✓`);
-}
 
-// ─── SUB-NAV ─────────────────────────────────────────────────────────────────
+// ─── RAAMWERK ────────────────────────────────────────────────────────────────
 
 const TABS = [
-  { id: 'overzicht', icon: 'grid',     label: 'Overzicht' },
-  { id: 'facturen',  icon: 'receipt',  label: 'Facturen' },
-  { id: 'klanten',   icon: 'users',    label: 'Klanten' },
-  { id: 'kosten',    icon: 'tag',      label: 'Kosten' },
-  { id: 'km',        icon: 'car',      label: 'Kilometers' },
-  { id: 'btw',       icon: 'clipboard',label: 'BTW' },
-  { id: 'wv',        icon: 'trend',    label: 'W&V' },
+  { id: 'overzicht', icon: 'grid',      label: 'Overzicht' },
+  { id: 'inkomen',   icon: 'money',     label: 'Inkomen' },
+  { id: 'kosten',    icon: 'tag',       label: 'Kosten' },
+  { id: 'facturen',  icon: 'receipt',   label: 'Facturen' },
+  { id: 'btw',       icon: 'clipboard', label: 'Btw' },
+  { id: 'winst',     icon: 'trend',     label: 'Winst' },
+  { id: 'km',        icon: 'car',       label: 'Km & uren' },
+  { id: 'klanten',   icon: 'users',     label: 'Klanten' },
 ];
-
-function buildSubNav(active, adminId) {
-  return `
-    <div class="bk-admin-switcher">
-      ${Object.values(ADMINS).map(a => `
-        <button class="bk-admin-btn${a.id === adminId ? ' active' : ''}" data-admin="${a.id}">
-          ${icon(a.icon)} ${a.label}
-        </button>
-      `).join('')}
-    </div>
-    <div class="bk-subnav">
-      ${TABS.map(t => `<button class="bk-subnav-btn${t.id === active ? ' active' : ''}" data-tab="${t.id}">${icon(t.icon)} ${t.label}</button>`).join('')}
-    </div>
-    <div id="bk-view"></div>
-  `;
-}
-
-// ─── MAIN RENDER ─────────────────────────────────────────────────────────────
+const VIEWS = { overzicht: viewOverview, inkomen: viewIncome, kosten: viewCosts, btw: viewVat, winst: viewProfit, km: viewKm };
 
 export async function render(container) {
-  const tab     = container.dataset.bkTab   || 'overzicht';
-  const adminId = container.dataset.bkAdmin || localStorage.getItem('bkAdmin') || 'taxi';
-  container.dataset.bkAdmin = adminId;
-  container.innerHTML = buildSubNav(tab, adminId);
+  const today = ymd(), D = container.dataset;
+  const tab   = TABS.some(t => t.id === D.bkTab) ? D.bkTab : D.bkTab === 'wv' ? 'winst' : 'overzicht';
+  const year  = Number(D.bkYear) || yearOf(today);
+  const data  = await loadBooks();
+  D.bkAdmin ||= localStorage.getItem('bkAdmin') || 'taxi';
+  const keep = D.bkShown === `${tab}-${year}` ? window.scrollY : 0;
+  const nav  = container.querySelector('.bk-subnav')?.scrollLeft || 0;
 
-  container.querySelectorAll('.bk-admin-btn').forEach(btn => {
-    btn.onclick = () => {
-      container.dataset.bkAdmin     = btn.dataset.admin;
-      container.dataset.bkTab       = 'overzicht';
-      container.dataset.invFilter   = '';
-      container.dataset.invSearch   = '';
-      container.dataset.clientSearch = '';
-      container.dataset.kostenYear  = '';
-      container.dataset.kmYear      = '';
-      container.dataset.btwQ        = '';
-      container.dataset.btwY        = '';
-      container.dataset.wvYear      = '';
-      localStorage.setItem('bkAdmin', btn.dataset.admin);
-      render(container);
-    };
-  });
-
-  container.querySelectorAll('.bk-subnav-btn').forEach(btn => {
-    btn.onclick = () => { container.dataset.bkTab = btn.dataset.tab; render(container); };
-  });
+  container.innerHTML = `
+    <div class="bx-top"><h1 class="page-title">Boekhouding</h1></div>
+    <div class="bx-bar">
+      <div class="bx-year" role="group" aria-label="Boekjaar">
+        <button type="button" data-y="-1" aria-label="Vorig jaar" ${year <= 2020 ? 'disabled' : ''}>‹</button><b>${year}</b>
+        <button type="button" data-y="1" aria-label="Volgend jaar" ${year > yearOf(today) ? 'disabled' : ''}>›</button>
+      </div>
+      <button type="button" class="btn secondary bx-exp" id="bk-export">${icon('download')} Exporteren</button>
+    </div>
+    <div class="bk-subnav" role="tablist">
+      ${TABS.map(t => `<button class="bk-subnav-btn${t.id === tab ? ' active' : ''}" role="tab" aria-selected="${t.id === tab}" data-tab="${t.id}">${icon(t.icon)} ${t.label}</button>`).join('')}
+    </div>
+    <div id="bk-view"></div>`;
 
   const view = container.querySelector('#bk-view');
+  const refresh = () => render(container);
+  const ctx = {
+    data, year, today, refresh, L: buildLedger(data, year),
+    go(to, { year: y, filter, invoice, newInvoice } = {}) {
+      if (y && y !== year) { D.bkYear = y; resetViews(); }
+      if (to === 'kosten') setCostFilter(filter);
+      if (to === 'facturen') { D.invFilter = filter || 'alle'; D.invSearch = ''; if (!newInvoice) D.bkAdmin = 'alle'; }
+      D.bkTab = to;
+      return render(container).then(() => {
+        if (newInvoice) { if (D.bkAdmin === 'alle') D.bkAdmin = 'taxi'; openInvoiceModal(container); }
+        const inv = invoice && data.invoices.find(i => i.id === invoice);
+        if (inv) openDetailModal(inv, container);
+      });
+    },
+  };
+  container.querySelectorAll('[data-y]').forEach(b => { b.onclick = () => { D.bkYear = year + Number(b.dataset.y); resetViews(); refresh(); }; });
+  container.querySelectorAll('.bk-subnav-btn').forEach(b => { b.onclick = () => ctx.go(b.dataset.tab); });
+  container.querySelector('#bk-export').onclick = () => openExport({ year, kind: tab === 'btw' ? 'kwartaal' : ['winst', 'overzicht'].includes(tab) && year < yearOf(today) ? 'jaar' : 'maand' });
 
-  const [allInvoices, allPurchases, allKmLogs, clients] = await Promise.all([
-    all('invoices'),
-    all('purchase_invoices'),
-    all('km_log'),
-    all('clients'),
-  ]);
-
-  // Filter op actieve administratie; records zonder adminId vallen onder 'taxi' (achterwaartse compatibiliteit)
-  const invoicesRaw = allInvoices.filter(i => (i.adminId || 'taxi') === adminId);
-  const purchases   = allPurchases.filter(p => (p.adminId || 'taxi') === adminId);
-  const kmLogs      = allKmLogs.filter(k => (k.adminId || 'taxi') === adminId);
-  const withStatus  = invoicesRaw.map(inv => ({ ...inv, _status: computeStatus(inv) }));
-
-  switch (tab) {
-    case 'overzicht': renderOverview(view, withStatus, purchases, kmLogs, container); break;
-    case 'facturen':  renderFacturen(view, withStatus, container); break;
-    case 'klanten':   renderKlanten(view, clients, withStatus, container); break;
-    case 'kosten':    renderKosten(view, purchases, container); break;
-    case 'km':        renderKm(view, kmLogs, container); break;
-    case 'btw':
-    case 'wv': {
-      // Taxi, Olijf en Adab vallen onder één onderneming (zelfde btw-nummer/KvK):
-      // btw-aangifte en inkomstenbelasting gaan over alles samen, niet per administratie.
-      const key   = tab === 'btw' ? 'btw' : 'kvk';
-      const group = Object.values(ADMINS).filter(a => a[key] === ADMINS[adminId]?.[key]).map(a => a.id);
-      const inGroup = r => group.includes(r.adminId || 'taxi');
-      const invG = allInvoices.filter(inGroup).map(inv => ({ ...inv, _status: computeStatus(inv) }));
-      const purG = allPurchases.filter(inGroup);
-      if (tab === 'btw') renderBTW(view, invG, purG, container, group);
-      else renderWV(view, invG, purG, allKmLogs.filter(inGroup), container, group);
-      break;
-    }
-    default:          renderOverview(view, withStatus, purchases, kmLogs, container);
+  if (VIEWS[tab]) VIEWS[tab](view, ctx);
+  else {
+    const mine = (i) => D.bkAdmin === 'alle' || (i.adminId || 'taxi') === D.bkAdmin;
+    const withStatus = data.invoices.map(inv => ({ ...inv, _status: computeStatus(inv) }));
+    if (tab === 'facturen') renderFacturen(view, withStatus.filter(i => mine(i) && yearOf(i.date) === year), container, year);
+    else renderKlanten(view, data.clients, withStatus, container);
   }
-  animateKPIs(view);
-}
-
-// ─── OVERZICHT ────────────────────────────────────────────────────────────────
-
-function renderOverview(view, invoices, purchases, kmLogs, container) {
-  const now  = new Date();
-  const y    = now.getFullYear();
-  const q    = Math.floor(now.getMonth() / 3);
-
-  // Jaaromzet (excl BTW, alleen betaalde + openstaande facturen)
-  const omzetYear   = invoices.filter(i => inYear(i.date, y)).reduce((s, i) => s + (i.totalExcl || 0), 0);
-  const kostenYear  = purchases.filter(i => inYear(i.date, y)).reduce((s, i) => s + (i.amountExcl || 0), 0);
-  const winstYear   = omzetYear - kostenYear;
-  const marge       = omzetYear > 0 ? Math.round(winstYear / omzetYear * 100) : 0;
-  const openCount   = invoices.filter(i => i._status !== 'betaald').length;
-  const openAmount  = invoices.filter(i => i._status !== 'betaald').reduce((s, i) => s + (i.totalIncl || 0), 0);
-  const overdueCount = invoices.filter(i => i._status === 'te-laat').length;
-
-  // BTW saldo dit kwartaal
-  const btwOntvangen = invoices.filter(i => inQuarter(i.date, q, y)).reduce((s, i) => s + (i.totalVat || 0), 0);
-  const btwBetaald   = purchases.filter(i => inQuarter(i.date, q, y)).reduce((s, i) => s + (i.vatAmount || 0), 0);
-  const btwSaldo     = btwOntvangen - btwBetaald;
-
-  // Openstaande/vervallen facturen eerst, daarna recente betaalde
-  const openInv  = invoices.filter(i => i._status === 'open' || i._status === 'te-laat')
-    .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
-  const otherInv = invoices.filter(i => i._status !== 'open' && i._status !== 'te-laat')
-    .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-  const recent = [...openInv, ...otherInv].slice(0, 5);
-
-  view.innerHTML = `
-    <div class="bk-hero card">
-      <div class="bk-hero-head">
-        <span class="bk-hero-label">Winst ${y}</span>
-        <span class="bk-hero-marge">${marge}% marge</span>
-      </div>
-      <div class="bk-hero-val money blurred-amount ${winstYear >= 0 ? 'pos' : 'neg'}" data-bk-count="${winstYear}">${fmtMoney(winstYear, true)}</div>
-      <div class="bk-hero-bar"><div class="bk-hero-bar-fill" style="width:${Math.max(2, Math.min(100, marge))}%"></div></div>
-      <div class="bk-hero-legend">
-        <span class="bk-leg"><i class="bk-dot bk-dot-rev"></i>Omzet <b class="money blurred-amount">${fmtMoney(omzetYear)}</b></span>
-        <span class="bk-leg"><i class="bk-dot bk-dot-cost"></i>Kosten <b class="money blurred-amount">${fmtMoney(kostenYear)}</b></span>
-      </div>
-    </div>
-
-    <div class="bk-kpi-grid">
-      <div class="bk-kpi">
-        <div class="bk-kpi-label">BTW Q${q + 1}</div>
-        <div class="bk-kpi-val money blurred-amount accent" data-bk-count="${btwSaldo}">${fmtMoney(btwSaldo, true)}</div>
-        <div class="bk-kpi-sub">${btwSaldo >= 0 ? 'te betalen' : 'terug te ontvangen'}</div>
-      </div>
-      <div class="bk-kpi">
-        <div class="bk-kpi-label">Openstaand</div>
-        <div class="bk-kpi-val money blurred-amount" data-bk-count="${openAmount}">${fmtMoney(openAmount, true)}</div>
-        <div class="bk-kpi-sub">${openCount} factuur${openCount === 1 ? '' : 'en'} incl. BTW</div>
-      </div>
-    </div>
-
-    ${overdueCount > 0 ? `
-      <div class="bk-alert">
-        <svg class="bk-alert-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 2.5 20h19L12 3.5z"/><path d="M12 9.5v5"/><path d="M12 17.6h.01"/></svg>
-        <span><strong>${overdueCount} factuur${overdueCount > 1 ? 'en' : ''} vervallen</strong> — betaling achterstallig</span>
-      </div>
-    ` : ''}
-
-    <div class="bk-quick-actions">
-      <button class="bk-qa" id="qa-factuur">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5h7L18 8.5V20a.5.5 0 0 1-.5.5H6a.5.5 0 0 1-.5-.5V4a.5.5 0 0 1 .5-.5z"/><path d="M12.8 3.5V8.5H18"/><path d="M11.6 12v5"/><path d="M9.1 14.5h5"/></svg>
-        <span>Nieuwe factuur</span></button>
-      <button class="bk-qa" id="qa-kosten">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.7h12v16.8l-2-1.3-2 1.3-2-1.3-2 1.3-2-1.3-2 1.3z"/><path d="M8.6 8.2h6.8"/><path d="M8.6 11.6h6.8"/><path d="M8.6 15h4.2"/></svg>
-        <span>Kosten boeken</span></button>
-      <button class="bk-qa" id="qa-km">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l1.5-4.2A2 2 0 0 1 8.4 7.4h7.2a2 2 0 0 1 1.9 1.4L19 13"/><rect x="3.6" y="12.8" width="16.8" height="4" rx="1.2"/><circle cx="7.4" cy="18" r="1.4"/><circle cx="16.6" cy="18" r="1.4"/></svg>
-        <span>Km registreren</span></button>
-    </div>
-
-    <div class="bk-section-head">
-      <span class="card-title">Openstaande facturen</span>
-      <span class="bk-badge${openCount > 0 ? ' bk-badge-warn' : ''}">${openCount} · ${fmtMoney(openAmount)}</span>
-    </div>
-
-    ${recent.length === 0 ? `<p class="muted" style="text-align:center;padding:20px 0">Nog geen facturen</p>` : `
-      <div class="bk-list">
-        ${recent.map(inv => `
-          <div class="bk-card card bk-card-sm" data-id="${inv.id}">
-            <div class="bk-card-top">
-              <span class="bk-card-client">${escapeHTML(inv.client?.name || '—')}</span>
-              <span class="bk-status bk-status-${inv._status}">${statusLabel(inv._status)}</span>
-            </div>
-            <div class="bk-card-bot" style="margin-top:6px">
-              <span style="font-size:.78rem;color:var(--text-dim)">${escapeHTML(inv.number || '')} · ${fmtDateShort(inv.date)}</span>
-              <div style="display:flex;align-items:center;gap:8px">
-                <span class="bk-card-amount money">${fmtMoney(inv.totalIncl || 0)}</span>
-                ${inv._status !== 'betaald' ? `<button class="bk-btn-paid" data-id="${escapeHTML(inv.id)}" style="font-size:.72rem;padding:3px 8px">✓</button>` : ''}
-              </div>
-            </div>
-          </div>
-        `).join('')}
-      </div>
-    `}
-  `;
-
-  view.querySelector('#qa-factuur').onclick = () => { container.dataset.bkTab = 'facturen'; render(container); setTimeout(() => openInvoiceModal(container), 100); };
-  view.querySelector('#qa-kosten').onclick  = () => { container.dataset.bkTab = 'kosten';   render(container); setTimeout(() => openNewPurchaseModal(container), 100); };
-  view.querySelector('#qa-km').onclick      = () => { container.dataset.bkTab = 'km';        render(container); setTimeout(() => openNewKmModal(container), 100); };
-
-  view.querySelectorAll('.bk-card-sm').forEach(card => {
-    card.onclick = (e) => {
-      if (e.target.closest('.bk-btn-paid')) return;
-      const inv = invoices.find(i => i.id === card.dataset.id);
-      if (inv) openDetailModal(inv, container);
-    };
-  });
-
-  view.querySelectorAll('.bk-card-sm .bk-btn-paid').forEach(btn => {
-    btn.onclick = async e => {
-      e.stopPropagation();
-      const inv = invoices.find(i => i.id === btn.dataset.id);
-      if (!inv) return;
-      await put('invoices', { ...cleanInv(inv), status: 'betaald', paidAt: ymd() });
-      ok('Factuur gemarkeerd als betaald ✓');
-      render(container);
-    };
-  });
+  const bar = container.querySelector('.bk-subnav'), act = bar.querySelector('.active');
+  bar.scrollLeft = nav;
+  if (act.offsetLeft < bar.scrollLeft || act.offsetLeft + act.offsetWidth > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = act.offsetLeft - 40;
+  if (keep) window.scrollTo(0, keep);
+  else if (D.bkShown) window.scrollTo(0, 0);
+  if (D.bkShown !== `${tab}-${year}`) animateKPIs(view);
+  D.bkShown = `${tab}-${year}`;
 }
 
 // ─── FACTUREN ────────────────────────────────────────────────────────────────
 
-function renderFacturen(view, invoices, container) {
-  const now      = new Date();
-  const yearStr  = String(now.getFullYear());
+function renderFacturen(view, invoices, container, year) {
   const filter   = container.dataset.invFilter || 'alle';
   const search   = (container.dataset.invSearch || '').toLowerCase();
 
-  const filteredInv = (filter === 'alle' ? invoices : invoices.filter(i => i._status === filter))
+  const filteredInv = (filter === 'alle' ? invoices : invoices.filter(i => i._status === filter || (filter === 'open' && i._status === 'te-laat')))
     .filter(i => !search ||
       (i.client?.name || '').toLowerCase().includes(search) ||
       (i.number || '').toLowerCase().includes(search) ||
@@ -545,21 +213,18 @@ function renderFacturen(view, invoices, container) {
 
   const sorted = [...filteredInv].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
 
-  const totalOpen  = invoices.filter(i => i._status === 'open').reduce((s, i) => s + (i.totalIncl || 0), 0);
+  const totalOpen  = invoices.filter(i => ['open', 'te-laat'].includes(i._status)).reduce((s, i) => s + (i.totalIncl || 0), 0);
   const totalLate  = invoices.filter(i => i._status === 'te-laat').length;
 
   view.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
-      <div>
-        <span style="font-size:.82rem;color:var(--text-dim)">${invoices.length} facturen · ${fmtMoney(totalOpen)} open</span>
-        ${totalLate > 0 ? `<span style="color:var(--danger);margin-left:8px;font-size:.82rem">⚠ ${totalLate} vervallen</span>` : ''}
-      </div>
-      <div style="display:flex;gap:8px">
-        <button class="btn" id="inv-csv-btn" style="background:var(--bg-elev-2);color:var(--text-dim);border:1px solid var(--border);padding:8px 12px;font-size:.8rem">${icon('stats')} CSV</button>
-        <button class="btn" id="rit-import-btn" style="background:var(--bg-elev-2);color:var(--accent);border:1.5px solid var(--accent);padding:8px 12px;font-size:.8rem">${icon('taxi')} Ritten</button>
-        <button class="btn bk-new-btn" id="new-inv-btn">+ Factuur</button>
-      </div>
+    <div class="bk-admin-switcher">
+      ${[{ id: 'alle', label: 'Alle' }, ...Object.values(ADMINS)].map(a => `<button class="bk-admin-btn${a.id === container.dataset.bkAdmin ? ' active' : ''}" data-admin="${a.id}">${a.label}</button>`).join('')}
     </div>
+    <div class="bx-actions" style="margin:0 0 12px">
+      <button class="btn bk-new-btn" id="new-inv-btn">Nieuwe factuur</button>
+      <button class="btn secondary" id="rit-import-btn">${icon('taxi')} Ritten plakken</button>
+    </div>
+    <p class="bx-sub" style="margin-bottom:12px">${invoices.length} ${invoices.length === 1 ? 'factuur' : 'facturen'} in ${year} · ${fmtMoney(totalOpen)} open${totalLate > 0 ? ` · <span class="bx-neg">${totalLate} vervallen</span>` : ''}</p>
 
     <div class="bk-client-search-wrap" style="margin-bottom:10px">
       <span style="opacity:.5">${icon('search')}</span>
@@ -570,7 +235,7 @@ function renderFacturen(view, invoices, container) {
       ${['alle','open','betaald','te-laat'].map(f => `
         <button class="bk-filter-chip${filter === f ? ' active' : ''}" data-filter="${f}">
           ${f === 'alle' ? 'Alle' : f === 'open' ? 'Open' : f === 'betaald' ? 'Betaald' : 'Vervallen'}
-          <span class="bk-chip-count">${invoices.filter(i => f === 'alle' || i._status === f).length}</span>
+          <span class="bk-chip-count">${invoices.filter(i => f === 'alle' || i._status === f || (f === 'open' && i._status === 'te-laat')).length}</span>
         </button>
       `).join('')}
     </div>
@@ -578,8 +243,8 @@ function renderFacturen(view, invoices, container) {
     ${sorted.length === 0 ? `
       <div class="section-empty" style="margin-top:30px">
         <div style="font-size:2rem;margin-bottom:10px">${icon('receipt')}</div>
-        <p style="font-weight:600;margin:0 0 4px">Geen facturen</p>
-        <p class="muted" style="font-size:.85rem;margin:0">Tik op "+ Factuur" om te beginnen</p>
+        <p style="font-weight:600;margin:0 0 4px">Geen facturen gevonden</p>
+        <p class="muted" style="font-size:.85rem;margin:0">${filter !== 'alle' || search ? 'Pas het filter of je zoekwoord aan.' : `Kies een ander jaar of maak je eerste factuur van ${year}.`}</p>
       </div>
     ` : `
       <div class="bk-list">
@@ -594,6 +259,7 @@ function renderFacturen(view, invoices, container) {
               <span>·</span>
               <span class="bk-card-date">${fmtDateLong(inv.date)}</span>
               ${inv.sentAt ? `<span class="bk-sent-badge">${icon('mail')} verstuurd</span>` : ''}
+              ${inv.creditOf ? '<span class="bx-tag">credit</span>' : inv.creditedBy ? '<span class="bx-tag">gecrediteerd</span>' : ''}
             </div>
             <div class="bk-card-bot">
               <div>
@@ -601,7 +267,7 @@ function renderFacturen(view, invoices, container) {
                 <div class="bk-amount-sub">excl. ${fmtMoney(inv.totalExcl || 0)} · BTW ${fmtMoney(inv.totalVat || 0)}</div>
               </div>
               <div class="bk-card-actions">
-                ${inv._status !== 'betaald' ? `<button class="bk-btn-paid" data-id="${escapeHTML(inv.id)}">✓</button>` : ''}
+                ${!['betaald', 'verrekend'].includes(inv._status) ? `<button class="bk-btn-paid" data-id="${escapeHTML(inv.id)}" aria-label="Markeer als betaald">✓</button>` : ''}
                 <button class="bk-btn-print" data-id="${escapeHTML(inv.id)}">${icon('print')}</button>
               </div>
             </div>
@@ -615,24 +281,9 @@ function renderFacturen(view, invoices, container) {
   view.querySelector('#new-inv-btn').onclick    = () => openInvoiceModal(container);
   view.querySelector('#rit-import-btn').onclick = () => openRitImportModal(container);
 
-  view.querySelector('#inv-csv-btn').onclick = () => exportCSV(
-    invoices.map(i => ({
-      Nummer: i.number || '',
-      Datum: i.date || '',
-      Vervaldatum: i.dueDate || '',
-      Status: statusLabel(computeStatus(i)),
-      Klant: i.client?.name || '',
-      KvK: i.client?.kvk || '',
-      Email: i.client?.email || '',
-      Omschrijving: (i.lines || []).map(l => String(l.description || '').replace(/\s*\n\s*/g, ' · ')).join(' | '),
-      'Excl BTW': (i.totalExcl || 0).toFixed(2).replace('.', ','),
-      'BTW%': [...new Set((i.lines || []).map(l => l.vatRate ?? 0))].join('/') || 0,
-      'BTW bedrag': (i.totalVat || 0).toFixed(2).replace('.', ','),
-      'Incl BTW': (i.totalIncl || 0).toFixed(2).replace('.', ','),
-    })),
-    `facturen-${new Date().getFullYear()}.csv`
-  );
-
+  view.querySelectorAll('.bk-admin-btn').forEach(btn => {
+    btn.onclick = () => { container.dataset.bkAdmin = btn.dataset.admin; if (btn.dataset.admin !== 'alle') localStorage.setItem('bkAdmin', btn.dataset.admin); render(container); };
+  });
   const searchInput = view.querySelector('#inv-search');
   if (searchInput) {
     let t = null;
@@ -674,511 +325,6 @@ function renderFacturen(view, invoices, container) {
   });
 }
 
-// ─── KOSTEN ──────────────────────────────────────────────────────────────────
-
-function renderKosten(view, purchases, container) {
-  const now    = new Date();
-  const year   = container.dataset.kostenYear ? parseInt(container.dataset.kostenYear) : now.getFullYear();
-  const yearPurchases = purchases.filter(p => inYear(p.date, year));
-
-  const totalExcl = yearPurchases.reduce((s, p) => s + (p.amountExcl || 0), 0);
-  const totalVat  = yearPurchases.reduce((s, p) => s + (p.vatAmount || 0), 0);
-  const totalIncl = yearPurchases.reduce((s, p) => s + (p.amountIncl || 0), 0);
-
-  // Per categorie
-  const byCat = {};
-  yearPurchases.forEach(p => {
-    const id = p.category || 'overig';
-    byCat[id] = (byCat[id] || 0) + (p.amountExcl || 0);
-  });
-
-  const sorted = [...yearPurchases].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-
-  const years = [...new Set(purchases.map(p => getYear(p.date)).filter(Boolean))].sort((a, b) => b - a);
-  if (!years.includes(now.getFullYear())) years.unshift(now.getFullYear());
-
-  view.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
-      <select id="kosten-year" class="bk-year-select">
-        ${years.map(y => `<option value="${y}" ${y === year ? 'selected' : ''}>${y}</option>`).join('')}
-      </select>
-      <div style="display:flex;gap:8px">
-        <button class="btn" id="kosten-csv-btn" style="background:var(--bg-elev-2);color:var(--text-dim);border:1px solid var(--border);padding:8px 12px;font-size:.8rem">${icon('stats')} CSV</button>
-        <button class="btn bk-new-btn" id="new-kosten-btn">+ Kosten</button>
-      </div>
-    </div>
-
-    <div class="bk-kosten-summary">
-      <div class="bk-ks-item">
-        <span>Totaal excl. BTW</span>
-        <span class="money" style="color:var(--danger)">${fmtMoney(totalExcl)}</span>
-      </div>
-      <div class="bk-ks-item">
-        <span>BTW betaald</span>
-        <span style="color:var(--text-dim)">${fmtMoney(totalVat)}</span>
-      </div>
-      <div class="bk-ks-item bk-ks-total">
-        <span>Totaal incl. BTW</span>
-        <span class="money" style="color:var(--danger)">${fmtMoney(totalIncl)}</span>
-      </div>
-    </div>
-
-    ${Object.keys(byCat).length > 0 ? `
-      <div class="bk-cat-bars">
-        ${Object.entries(byCat).sort((a, b) => b[1] - a[1]).map(([id, amt]) => {
-          const cat = catInfo(id);
-          const pct = totalExcl > 0 ? Math.round(amt / totalExcl * 100) : 0;
-          return `
-            <div class="bk-cat-row">
-              <span class="bk-cat-label">${icon(cat.icon)} ${cat.label}</span>
-              <div class="bk-cat-bar-wrap">
-                <div class="bk-cat-bar" style="--bk-bar-w:${pct}%;width:var(--bk-bar-w,0)"></div>
-              </div>
-              <span class="bk-cat-amt">${fmtMoney(amt)}</span>
-            </div>
-          `;
-        }).join('')}
-      </div>
-    ` : ''}
-
-    ${sorted.length === 0 ? `
-      <div class="section-empty" style="margin-top:20px">
-        <div style="font-size:2rem;margin-bottom:10px">${icon('tag')}</div>
-        <p style="font-weight:600;margin:0 0 4px">Geen kosten in ${year}</p>
-        <p class="muted" style="font-size:.85rem;margin:0">Boek zakelijke kosten om BTW terug te vragen</p>
-      </div>
-    ` : `
-      <div class="card-title" style="margin:16px 0 8px">Alle kosten ${year}</div>
-      <div class="bk-list">
-        ${sorted.map((p, idx) => {
-          const cat = catInfo(p.category || 'overig');
-          return `
-            <div class="bk-cost-card card" style="--i:${idx}" data-id="${escapeHTML(p.id)}">
-              <div style="display:flex;justify-content:space-between;align-items:flex-start">
-                <div>
-                  <div style="font-weight:600">${icon(cat.icon)} ${escapeHTML(p.vendor || '—')}</div>
-                  <div style="font-size:.78rem;color:var(--text-dim);margin-top:2px">${cat.label} · ${fmtDateShort(p.date)}</div>
-                  ${p.description ? `<div style="font-size:.8rem;color:var(--text-dim)">${escapeHTML(p.description)}</div>` : ''}
-                </div>
-                <div style="text-align:right">
-                  <div class="money" style="color:var(--danger)">${fmtMoney(p.amountIncl || 0)}</div>
-                  <div style="font-size:.7rem;color:var(--text-faint)">BTW ${p.vatRate || 0}%: ${fmtMoney(p.vatAmount || 0)}</div>
-                </div>
-              </div>
-            </div>
-          `;
-        }).join('')}
-      </div>
-    `}
-  `;
-
-  view.querySelector('#new-kosten-btn').onclick = () => openNewPurchaseModal(container);
-  view.querySelector('#kosten-year').onchange = e => { container.dataset.kostenYear = e.target.value; render(container); };
-  view.querySelector('#kosten-csv-btn').onclick = () => exportCSV(
-    yearPurchases.map(p => ({
-      Datum: p.date || '',
-      Leverancier: p.vendor || '',
-      Omschrijving: p.description || '',
-      Categorie: catInfo(p.category || 'overig').label,
-      'Excl BTW': (p.amountExcl || 0).toFixed(2).replace('.', ','),
-      'BTW%': p.vatRate || 0,
-      'BTW bedrag': (p.vatAmount || 0).toFixed(2).replace('.', ','),
-      'Incl BTW': (p.amountIncl || 0).toFixed(2).replace('.', ','),
-    })),
-    `kosten-${year}.csv`
-  );
-
-  view.querySelectorAll('.bk-cost-card').forEach(card => {
-    card.onclick = () => {
-      const p = purchases.find(x => x.id === card.dataset.id);
-      if (p) openPurchaseDetailModal(p, container);
-    };
-  });
-}
-
-// ─── KILOMETERS ──────────────────────────────────────────────────────────────
-
-function renderKm(view, kmLogs, container) {
-  const now  = new Date();
-  const year = container.dataset.kmYear ? parseInt(container.dataset.kmYear) : now.getFullYear();
-  const yearLogs = kmLogs.filter(k => inYear(k.date, year) && !k.isPrivate);
-  const allYearLogs = kmLogs.filter(k => inYear(k.date, year));
-
-  const totalZakelijk = yearLogs.reduce((s, k) => s + (Number(k.km) || 0), 0);
-  const totalPrive    = allYearLogs.filter(k => k.isPrivate).reduce((s, k) => s + (Number(k.km) || 0), 0);
-  const aftrek        = totalZakelijk * KM_VERGOEDING;
-
-  const sorted = [...allYearLogs].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-
-  // Per maand zakelijk
-  const byMonth = {};
-  yearLogs.forEach(k => {
-    const m = getMonth(k.date);
-    byMonth[m] = (byMonth[m] || 0) + (Number(k.km) || 0);
-  });
-
-  const years = [...new Set(kmLogs.map(k => getYear(k.date)).filter(Boolean))].sort((a, b) => b - a);
-  if (!years.includes(now.getFullYear())) years.unshift(now.getFullYear());
-
-  const maanden = ['jan','feb','mrt','apr','mei','jun','jul','aug','sep','okt','nov','dec'];
-  const maxKm   = Math.max(...Object.values(byMonth), 1);
-
-  view.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
-      <select id="km-year" class="bk-year-select">
-        ${years.map(y => `<option value="${y}" ${y === year ? 'selected' : ''}>${y}</option>`).join('')}
-      </select>
-      <button class="btn bk-new-btn" id="new-km-btn">+ Rit</button>
-    </div>
-
-    <div class="bk-km-summary">
-      <div class="bk-km-stat">
-        <div class="bk-km-val">${totalZakelijk.toLocaleString('nl-NL')}</div>
-        <div class="bk-km-label">Zakelijke km</div>
-      </div>
-      <div class="bk-km-stat">
-        <div class="bk-km-val money">${fmtMoney(aftrek)}</div>
-        <div class="bk-km-label">Aftrek (€0,23/km)</div>
-      </div>
-      <div class="bk-km-stat">
-        <div class="bk-km-val">${totalPrive.toLocaleString('nl-NL')}</div>
-        <div class="bk-km-label">Privé km</div>
-      </div>
-    </div>
-
-    ${Object.keys(byMonth).length > 0 ? `
-      <div class="bk-km-chart">
-        ${maanden.map((m, i) => {
-          const km = byMonth[i] || 0;
-          const h  = maxKm > 0 ? Math.round(km / maxKm * 60) : 0;
-          return `
-            <div class="bk-km-col">
-              <div class="bk-km-bar-wrap">
-                <div class="bk-km-bar bar" style="--bk-bar-h:${h}px;height:var(--bk-bar-h,0)" title="${km} km"></div>
-              </div>
-              <div class="bk-km-month">${m}</div>
-            </div>
-          `;
-        }).join('')}
-      </div>
-    ` : ''}
-
-    ${sorted.length === 0 ? `
-      <div class="section-empty" style="margin-top:20px">
-        <div style="font-size:2rem;margin-bottom:10px">${icon('car')}</div>
-        <p style="font-weight:600;margin:0 0 4px">Geen ritten in ${year}</p>
-        <p class="muted" style="font-size:.85rem;margin:0">Registreer zakelijke kilometers voor aftrek</p>
-      </div>
-    ` : `
-      <div class="card-title" style="margin:16px 0 8px">Ritten ${year}</div>
-      <div class="bk-list">
-        ${sorted.map((k, idx) => `
-          <div class="bk-km-card card" style="--i:${idx}" data-id="${escapeHTML(k.id)}">
-            <div style="display:flex;justify-content:space-between;align-items:center">
-              <div>
-                <div style="font-weight:600">${k.isPrivate ? icon('home') : icon('briefcase')} ${escapeHTML(k.from || '—')} → ${escapeHTML(k.to || '—')}</div>
-                <div style="font-size:.78rem;color:var(--text-dim);margin-top:2px">${fmtDateShort(k.date)} · ${escapeHTML(k.purpose || '')}</div>
-              </div>
-              <div style="text-align:right">
-                <div style="font-weight:700;font-size:1.05rem">${Number(k.km || 0).toLocaleString('nl-NL')} km</div>
-                ${!k.isPrivate ? `<div style="font-size:.7rem;color:var(--ok)">${fmtMoney((Number(k.km) || 0) * KM_VERGOEDING)} aftrek</div>` : `<div style="font-size:.7rem;color:var(--text-faint)">Privé</div>`}
-              </div>
-            </div>
-          </div>
-        `).join('')}
-      </div>
-    `}
-  `;
-
-  view.querySelector('#new-km-btn').onclick = () => openNewKmModal(container);
-  view.querySelector('#km-year').onchange = e => { container.dataset.kmYear = e.target.value; render(container); };
-
-  view.querySelectorAll('.bk-km-card').forEach(card => {
-    card.onclick = () => {
-      const k = kmLogs.find(x => x.id === card.dataset.id);
-      if (k) openKmDetailModal(k, container);
-    };
-  });
-}
-
-// ─── BTW-AANGIFTE ────────────────────────────────────────────────────────────
-
-// Klein blokje boven BTW/W&V: welke administraties zijn samengevoegd + omzet per administratie
-function groupNotice(group, invoices, label) {
-  if (group.length < 2) return '';
-  const per = group.map(id => {
-    const omzet = invoices.filter(i => (i.adminId || 'taxi') === id).reduce((s, i) => s + (i.totalExcl || 0), 0);
-    return `${escapeHTML(ADMINS[id].label)} ${fmtMoney(omzet)}`;
-  }).join(' · ');
-  return `<div class="bk-group-note"><span class="bk-group-ic">${icon('building')}</span><div><div>${label}: <strong>${group.map(id => escapeHTML(ADMINS[id].label)).join(' + ')}</strong> samen — één onderneming, één btw-nummer.</div><div class="bk-group-per">Omzet excl. btw: ${per}</div></div></div>`;
-}
-
-function renderBTW(view, invoices, purchases, container, group = []) {
-  const now    = new Date();
-  const curQ   = Math.floor(now.getMonth() / 3);
-  const curY   = now.getFullYear();
-  const selQ   = (container.dataset.btwQ !== '' && container.dataset.btwQ != null) ? parseInt(container.dataset.btwQ, 10) : curQ;
-  const selY   = container.dataset.btwY ? parseInt(container.dataset.btwY) : curY;
-
-  // BTW over verkoopfacturen — som per BTW-tarief over alle regels (niet alleen lines[0])
-  const qInvoices = invoices.filter(i => inQuarter(i.date, selQ, selY));
-  // Rubrieken aangifte: 1a = hoog tarief (21%), 1b = laag tarief (9%), 1c = overige tarieven,
-  // 1e = 0% / verlegd. Vrijgestelde omzet (art. 11, bv. Adab) en KOR horen níet in de aangifte.
-  let omzet9 = 0, btw9 = 0, omzet21 = 0, btw21 = 0, omzetOv = 0, btwOv = 0, omzetVerl = 0, omzetVrij = 0;
-  const inv9Set = new Set(), inv21Set = new Set(), invOvSet = new Set(), invVerlSet = new Set(), invVrijSet = new Set();
-  for (const inv of qInvoices) {
-    const verlegd = inv.vatNote === VAT_NOTES.verlegd;
-    for (const line of (inv.lines || [])) {
-      const rate = Number(line.vatRate ?? 0);
-      const excl = line.amountExcl ?? 0;
-      const vat  = line.vatAmount  ?? 0;
-      if (rate === 21)     { omzet21 += excl; btw21 += vat; inv21Set.add(inv.id); }
-      else if (rate === 9) { omzet9  += excl; btw9  += vat; inv9Set.add(inv.id); }
-      else if (rate > 0)   { omzetOv += excl; btwOv += vat; invOvSet.add(inv.id); }
-      else if (verlegd)    { omzetVerl += excl; invVerlSet.add(inv.id); }
-      else                 { omzetVrij += excl; invVrijSet.add(inv.id); }
-    }
-  }
-  const totOmzet = omzet9 + omzet21 + omzetOv + omzetVerl + omzetVrij;
-  const nFact = n => `${n} ${n === 1 ? 'factuur' : 'facturen'}`;
-  const totBtwAf = btw9 + btw21 + btwOv;
-
-  // Voorbelasting (BTW op inkoopfacturen)
-  const purQ    = purchases.filter(p => inQuarter(p.date, selQ, selY));
-  const voorBel = purQ.reduce((s, p) => s + (p.vatAmount || 0), 0);
-
-  // Saldo
-  const saldo = totBtwAf - voorBel;
-
-  // Deadline: 30 dagen na einde kwartaal
-  const { end } = quarterDates(selQ, selY);
-  const deadline = addDays(end, 30);
-  const isLate   = ymd() > deadline;
-  const isPast   = end < ymd();
-
-  // Kwartaal picker
-  const quarters = [];
-  for (let y = curY; y >= curY - 2; y--) {
-    for (let q = 3; q >= 0; q--) {
-      if (y === curY && q > curQ) continue;
-      quarters.push({ q, y });
-    }
-  }
-
-  view.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
-      <div class="card-title">BTW-aangifte</div>
-      <select id="btw-kwartaal" class="bk-year-select">
-        ${quarters.map(({ q, y }) => `
-          <option value="${q}-${y}" ${q === selQ && y === selY ? 'selected' : ''}>${quarterLabel(q, y)}</option>
-        `).join('')}
-      </select>
-    </div>
-
-    ${groupNotice(group, qInvoices, 'Aangifte voor')}
-
-    ${isPast ? `
-      <div class="bk-btw-deadline ${isLate ? 'bk-deadline-late' : ''}">
-        ${isLate ? icon('warning') + ' Aangifte deadline verstreken' : `${icon('calendar')} Aangifte deadline: ${fmtDateLong(deadline)}`}
-      </div>
-    ` : ''}
-
-    <div class="bk-btw-table">
-      <div class="bk-btw-section-head">Leveringen/diensten</div>
-
-      <div class="bk-btw-row">
-        <span class="bk-btw-rubriek">1a</span>
-        <span>Hoog tarief 21% — ${nFact(inv21Set.size)}</span>
-        <span class="money">${fmtMoney(omzet21)}</span>
-        <span class="bk-btw-vat">${fmtMoney(btw21)}</span>
-      </div>
-      <div class="bk-btw-row">
-        <span class="bk-btw-rubriek">1b</span>
-        <span>Laag tarief 9% — ${nFact(inv9Set.size)}</span>
-        <span class="money">${fmtMoney(omzet9)}</span>
-        <span class="bk-btw-vat">${fmtMoney(btw9)}</span>
-      </div>
-      ${omzetOv ? `
-        <div class="bk-btw-row">
-          <span class="bk-btw-rubriek">1c</span>
-          <span>Overige tarieven — ${nFact(invOvSet.size)}</span>
-          <span class="money">${fmtMoney(omzetOv)}</span>
-          <span class="bk-btw-vat">${fmtMoney(btwOv)}</span>
-        </div>
-      ` : ''}
-      ${omzetVerl ? `
-        <div class="bk-btw-row">
-          <span class="bk-btw-rubriek">1e</span>
-          <span>0% / btw verlegd — ${nFact(invVerlSet.size)}</span>
-          <span class="money">${fmtMoney(omzetVerl)}</span>
-          <span class="bk-btw-vat">—</span>
-        </div>
-      ` : ''}
-      ${omzetVrij ? `
-        <div class="bk-btw-row bk-btw-row-info">
-          <span class="bk-btw-rubriek">—</span>
-          <span>Vrijgesteld (bv. art. 11) — ${nFact(invVrijSet.size)} · hoort niet in de aangifte</span>
-          <span class="money">${fmtMoney(omzetVrij)}</span>
-          <span class="bk-btw-vat">—</span>
-        </div>
-      ` : ''}
-
-      <div class="bk-btw-subtotal">
-        <span>Totaal omzet</span>
-        <span class="money">${fmtMoney(totOmzet)}</span>
-        <span>BTW verschuldigd</span>
-        <span class="money">${fmtMoney(totBtwAf)}</span>
-      </div>
-
-      <div class="bk-btw-section-head" style="margin-top:12px">Voorbelasting (aftrekbaar)</div>
-      <div class="bk-btw-row">
-        <span class="bk-btw-rubriek">5b</span>
-        <span>BTW op inkopen — ${purQ.length} ${purQ.length === 1 ? 'bon' : 'bonnen'}</span>
-        <span></span>
-        <span class="bk-btw-vat" style="color:var(--ok)">- ${fmtMoney(voorBel)}</span>
-      </div>
-
-      <div class="bk-btw-saldo ${saldo > 0 ? 'bk-saldo-betalen' : 'bk-saldo-terug'}">
-        <span>${saldo > 0 ? 'Te betalen aan Belastingdienst' : 'Terug te ontvangen'}</span>
-        <span class="money">${fmtMoney(Math.abs(saldo))}</span>
-      </div>
-    </div>
-
-    <button class="btn secondary bk-act-wide" id="btw-copy" style="margin-top:14px">Kopieer aangifte-samenvatting</button>
-
-    <div class="bk-btw-disclaimer">
-      ℹ️ Dit is een indicatie. Controleer altijd via Mijn Belastingdienst Zakelijk. Aangifte uiterlijk ${fmtDateLong(deadline)}.
-    </div>
-  `;
-
-  view.querySelector('#btw-kwartaal').onchange = e => {
-    const [q, y] = e.target.value.split('-');
-    container.dataset.btwQ = q;
-    container.dataset.btwY = y;
-    render(container);
-  };
-
-  view.querySelector('#btw-copy').onclick = () => {
-    const eur = n => fmtMoneyPDF(n);
-    const text = [
-      `BTW-aangifte ${quarterLabel(selQ, selY)}${group.length > 1 ? ` (${group.map(id => ADMINS[id].label).join(' + ')})` : ''}`,
-      '',
-      `Rubriek 1a (hoog, 21%): omzet ${eur(omzet21)} | btw ${eur(btw21)}`,
-      `Rubriek 1b (laag, 9%): omzet ${eur(omzet9)} | btw ${eur(btw9)}`,
-      ...(omzetOv ? [`Rubriek 1c (overige tarieven): omzet ${eur(omzetOv)} | btw ${eur(btwOv)}`] : []),
-      ...(omzetVerl ? [`Rubriek 1e (0% / verlegd): omzet ${eur(omzetVerl)}`] : []),
-      `Rubriek 5b (voorbelasting): ${eur(voorBel)}`,
-      ...(omzetVrij ? ['', `Niet aangeven - vrijgestelde omzet: ${eur(omzetVrij)}`] : []),
-      '',
-      `${saldo > 0 ? 'TE BETALEN' : 'TERUG TE ONTVANGEN'}: ${eur(Math.abs(saldo))}`,
-    ].join('\n');
-    navigator.clipboard.writeText(text).then(() => ok('Samenvatting gekopieerd')).catch(() => err('Kopiëren mislukt'));
-  };
-}
-
-// ─── WINST & VERLIES ─────────────────────────────────────────────────────────
-
-function renderWV(view, invoices, purchases, kmLogs, container, group = []) {
-  const now  = new Date();
-  const year = container.dataset.wvYear ? parseInt(container.dataset.wvYear) : now.getFullYear();
-
-  const invYear = invoices.filter(i => inYear(i.date, year));
-  const purYear = purchases.filter(p => inYear(p.date, year));
-  const kmYear  = kmLogs.filter(k => inYear(k.date, year) && !k.isPrivate);
-
-  const omzet    = invYear.reduce((s, i) => s + (i.totalExcl || 0), 0);
-  const kosten   = purYear.reduce((s, p) => s + (p.amountExcl || 0), 0);
-  const kmTotaal = kmYear.reduce((s, k) => s + (Number(k.km) || 0), 0);
-  const kmAftrek = kmTotaal * KM_VERGOEDING;
-
-  const brutoWinst  = omzet - kosten - kmAftrek;
-  const fis = fiscaal(year);
-  const zelfstAftrek = brutoWinst > 0 ? Math.min(fis.zelfst, brutoWinst) : 0;
-  const naZelfst    = Math.max(0, brutoWinst - zelfstAftrek);
-  const mkbAftrek   = naZelfst * fis.mkb;
-  const belastbaar  = Math.max(0, naZelfst - mkbAftrek);
-
-  // Belasting schatting (box 1, schijven van dat jaar)
-  const belasting = box1Tax(belastbaar, fis.schijven);
-
-  const nettoNaBelasting = brutoWinst - belasting;
-
-  const years = [...new Set([...invoices, ...purchases].map(i => getYear(i.date)).filter(Boolean))].sort((a, b) => b - a);
-  if (!years.includes(now.getFullYear())) years.unshift(now.getFullYear());
-
-  view.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">
-      <div class="card-title">Winst &amp; Verlies ${year}</div>
-      <select id="wv-year" class="bk-year-select">
-        ${years.map(y => `<option value="${y}" ${y === year ? 'selected' : ''}>${y}</option>`).join('')}
-      </select>
-    </div>
-
-    ${groupNotice(group, invYear, 'Winst over')}
-
-    <div class="bk-wv-table">
-      <div class="bk-wv-section">OMZET</div>
-      <div class="bk-wv-row">
-        <span>Verkoopfacturen (excl. BTW)</span>
-        <span class="money" style="color:var(--ok)">${fmtMoney(omzet)}</span>
-      </div>
-      <div class="bk-wv-row bk-wv-subtotal">
-        <span>Totale omzet</span>
-        <span class="money" style="color:var(--ok)">${fmtMoney(omzet)}</span>
-      </div>
-
-      <div class="bk-wv-section" style="margin-top:12px">KOSTEN</div>
-      <div class="bk-wv-row">
-        <span>Zakelijke kosten (excl. BTW)</span>
-        <span class="money" style="color:var(--danger)">- ${fmtMoney(kosten)}</span>
-      </div>
-      <div class="bk-wv-row">
-        <span>Kilometeraftrek (${kmTotaal.toLocaleString('nl-NL')} km × €0,23)</span>
-        <span class="money" style="color:var(--danger)">- ${fmtMoney(kmAftrek)}</span>
-      </div>
-      <div class="bk-wv-row bk-wv-subtotal">
-        <span>Totale kosten</span>
-        <span class="money" style="color:var(--danger)">- ${fmtMoney(kosten + kmAftrek)}</span>
-      </div>
-
-      <div class="bk-wv-row bk-wv-result ${brutoWinst >= 0 ? 'bk-wv-positive' : 'bk-wv-negative'}">
-        <span>Bruto winst</span>
-        <span class="money">${fmtMoney(brutoWinst)}</span>
-      </div>
-    </div>
-
-    <div class="bk-wv-table" style="margin-top:12px">
-      <div class="bk-wv-section">FISCALE AFTREKKEN (schatting, cijfers ${fis.year})</div>
-      <div class="bk-wv-row">
-        <span>Zelfstandigenaftrek (max. € ${fis.zelfst.toLocaleString('nl-NL')})</span>
-        <span class="money" style="color:var(--ok)">- ${fmtMoney(zelfstAftrek)}</span>
-      </div>
-      <div class="bk-wv-row">
-        <span>MKB-winstvrijstelling (${String(fis.mkb * 100).replace('.', ',')}%)</span>
-        <span class="money" style="color:var(--ok)">- ${fmtMoney(mkbAftrek)}</span>
-      </div>
-      <div class="bk-wv-row bk-wv-subtotal">
-        <span>Belastbare winst</span>
-        <span class="money">${fmtMoney(belastbaar)}</span>
-      </div>
-      <div class="bk-wv-row">
-        <span>Inkomstenbelasting (schatting)</span>
-        <span class="money" style="color:var(--danger)">- ${fmtMoney(belasting)}</span>
-      </div>
-
-      <div class="bk-wv-row bk-wv-netto ${nettoNaBelasting >= 0 ? 'bk-wv-positive' : 'bk-wv-negative'}">
-        <span>${icon('money')} Netto over (na belasting)</span>
-        <span class="money" style="font-size:1.1rem">${fmtMoney(nettoNaBelasting)}</span>
-      </div>
-    </div>
-
-    <div class="bk-btw-disclaimer">
-      ⚠ Dit is een ruwe schatting. Zelfstandigenaftrek geldt alleen bij minimaal 1.225 uur per jaar (urencriterium). Heffingskortingen, startersaftrek en andere persoonlijke omstandigheden zijn niet meegenomen. Laat je aangifte controleren door een boekhouder.
-    </div>
-  `;
-
-  view.querySelector('#wv-year').onchange = e => { container.dataset.wvYear = e.target.value; render(container); };
-}
 
 // ─── KLANTEN ─────────────────────────────────────────────────────────────────
 
@@ -2043,6 +1189,7 @@ async function openInvoiceModal(container, { prefillClient = null, existingInv =
   const isEdit   = !!existingInv;
   const bedrijf  = isEdit ? (ADMINS[existingInv.adminId || 'taxi'] || ADMINS.taxi) : getAdmin(container);
   const number   = isEdit ? existingInv.number : await nextInvoiceNumber(bedrijf);
+  let autoNumber = number;
   const todayStr = ymd();
   const dueStr   = isEdit ? existingInv.dueDate : addDays(todayStr, bedrijf.termijn);
   const inv0     = existingInv || {};
@@ -2118,7 +1265,7 @@ async function openInvoiceModal(container, { prefillClient = null, existingInv =
           <textarea id="bk-desc" class="bk-desc-area" rows="2" placeholder="${escapeHTML(bedrijf.defaultDesc)}" ${isMultiLine ? '' : 'required'}>${escapeHTML(invDesc)}</textarea>
           <label>Bedrag *</label>
           <div class="bk-amount-row">
-            <input id="bk-amount" type="text" inputmode="decimal" placeholder="320" value="${isEdit ? (inv0.totalIncl || '') : ''}" ${isMultiLine ? '' : 'required'} />
+            <input id="bk-amount" type="text" inputmode="decimal" placeholder="320" value="${isEdit ? amountInput(inv0.totalIncl) : ''}" ${isMultiLine ? '' : 'required'} />
             <label class="bk-radio"><input type="radio" name="bk-ie" value="incl" checked /> Incl. BTW</label>
             <label class="bk-radio"><input type="radio" name="bk-ie" value="excl" /> Excl. BTW</label>
           </div>
@@ -2150,6 +1297,10 @@ async function openInvoiceModal(container, { prefillClient = null, existingInv =
           <label>Vervaldatum (${bedrijf.termijn} dagen)</label>
           <input id="bk-due" type="date" value="${dueStr}" required />
         </div>
+
+        ${bedrijf.id === 'taxi' ? `
+        <label>Inkomensbron <span class="bk-label-hint">staat niet op de factuur</span></label>
+        <select id="bk-channel">${channelOptions(inv0.channel)}</select>` : ''}
 
         <label>Interne notitie (staat niet op factuur)</label>
         <textarea id="bk-note" rows="2" style="resize:vertical" placeholder="Optioneel…">${escapeHTML(inv0.note || '')}</textarea>
@@ -2280,6 +1431,9 @@ async function openInvoiceModal(container, { prefillClient = null, existingInv =
   }
   backdrop.querySelector('#bk-date').addEventListener('change', e => {
     backdrop.querySelector('#bk-due').value = addDays(e.target.value, bedrijf.termijn);
+    // Andere jaargang → eigen nummerreeks (alleen als het nummer niet zelf is aangepast)
+    const nr = backdrop.querySelector('#bk-number');
+    if (!isEdit && e.target.value && nr.value.trim() === autoNumber) nextInvoiceNumber(bedrijf, e.target.value).then(n => { nr.value = autoNumber = n; });
   });
 
   // Show calc preview immediately if editing (only for single-line)
@@ -2338,6 +1492,9 @@ async function openInvoiceModal(container, { prefillClient = null, existingInv =
       note:    backdrop.querySelector('#bk-note').value.trim(),
       client, lines, totalExcl, totalVat, totalIncl,
     };
+    if (bedrijf.id === 'taxi') inv.channel = backdrop.querySelector('#bk-channel').value;
+    const twin = (await all('invoices')).find(i => i.id !== inv.id && i.number === inv.number);
+    if (twin) { err(`Nummer ${inv.number} bestaat al`); backdrop.querySelector('#bk-number').focus(); return; }
     if (isLessons) {
       Object.assign(inv, { kind: 'lessen', period: lessonData.period, reference: lessonData.reference, vatNote: lessonData.vatNote });
     } else if (vatNoteSingle !== null) {
@@ -2575,262 +1732,29 @@ function refreshCalc(backdrop) {
   `;
 }
 
-// ─── NIEUWE KOSTEN MODAL ──────────────────────────────────────────────────────
 
-function openNewPurchaseModal(container) {
-  const bedrijf  = getAdmin(container);
-  const todayStr = ymd();
-  const backdrop = document.createElement('div');
-  backdrop.className = 'modal-backdrop';
-  backdrop.innerHTML = `
-    <div class="modal bk-modal">
-      <button type="button" class="modal-close" id="pk-x">×</button>
-      <h2 style="margin:0 0 16px">Kosten boeken</h2>
-      <!-- Bonnetje scanner -->
-      <div class="rcpt-scan-wrap">
-        <input type="file" id="rcpt-file" accept="image/*" capture="environment" style="display:none" />
-        <button type="button" id="rcpt-btn" class="btn rcpt-scan-btn">
-          ${icon('camera')} Bonnetje scannen
-        </button>
-        <div id="rcpt-area" style="display:none">
-          <div id="rcpt-prog-wrap" class="rcpt-prog-wrap">
-            <div id="rcpt-prog-bar" class="rcpt-prog-bar"></div>
-          </div>
-          <div id="rcpt-status" class="rcpt-status">Scannen…</div>
-          <div id="rcpt-tags" class="rcpt-tags" style="display:none"></div>
-        </div>
-      </div>
-      <form id="pk-form" autocomplete="off">
-        <div class="bk-form-section">
-          <div class="bk-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.5a2 2 0 0 1 2-2h5.2a2 2 0 0 1 1.4.6l6.4 6.4a1.8 1.8 0 0 1 0 2.5l-4.8 4.8a1.8 1.8 0 0 1-2.5 0L5.3 13.4A2 2 0 0 1 4 11.5z"/><circle cx="8.4" cy="9.4" r="1.1" fill="currentColor" stroke="none"/></svg>Kosten</div>
-          <label>Leverancier / winkel *</label>
-          <input id="pk-vendor" type="text" placeholder="bijv. Shell, Gamma, …" required />
-          <label>Omschrijving</label>
-          <input id="pk-desc" type="text" placeholder="bijv. Brandstof 13 juni" />
-          <label>Categorie</label>
-          <select id="pk-cat">
-            ${CATS.map(c => `<option value="${c.id}">${c.label}</option>`).join('')}
-          </select>
-          <label>Bedrag *</label>
-          <div class="bk-amount-row">
-            <input id="pk-amount" type="text" inputmode="decimal" placeholder="80" required />
-            <label class="bk-radio"><input type="radio" name="pk-ie" value="incl" checked /> Incl. BTW</label>
-            <label class="bk-radio"><input type="radio" name="pk-ie" value="excl" /> Excl. BTW</label>
-          </div>
-          <label style="margin-top:10px">BTW-tarief</label>
-          <select id="pk-vat">
-            <option value="21">21% — standaard</option>
-            <option value="9">9% — verlaagd</option>
-            <option value="0">0% — geen BTW aftrek</option>
-          </select>
-          <div id="pk-calc" class="bk-calc-preview" style="display:none"></div>
-        </div>
-        <div class="bk-form-section">
-          <div class="bk-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5.2" width="16" height="14.6" rx="2"/><path d="M4 9.4h16"/><path d="M8 3.4v3.2"/><path d="M16 3.4v3.2"/></svg>Datum</div>
-          <label>Datum</label>
-          <input id="pk-date" type="date" value="${todayStr}" required />
-          <label>Factuurnummer leverancier (optioneel)</label>
-          <input id="pk-invnr" type="text" placeholder="bijv. INV-2026-001" />
-        </div>
-        <button type="submit" class="btn block" style="margin-top:16px;padding:14px">Kosten opslaan</button>
-      </form>
-    </div>
-  `;
-
-  document.body.appendChild(backdrop);
-  backdrop.querySelector('#pk-x').onclick = () => backdrop.remove();
-  backdrop.addEventListener('click', e => { if (e.target === backdrop) backdrop.remove(); });
-
-  const refreshFn = () => refreshPurchaseCalc(backdrop);
-  backdrop.querySelector('#pk-amount').addEventListener('input', refreshFn);
-  backdrop.querySelector('#pk-vat').addEventListener('input', refreshFn);
-  backdrop.querySelectorAll('input[name="pk-ie"]').forEach(r => r.addEventListener('change', refreshFn));
-
-  // ── Bonnetje scanner ──────────────────────────────────────────────────────
-  const rcptFile = backdrop.querySelector('#rcpt-file');
-  const rcptBtn  = backdrop.querySelector('#rcpt-btn');
-  const rcptArea = backdrop.querySelector('#rcpt-area');
-  const rcptProg = backdrop.querySelector('#rcpt-prog-bar');
-  const rcptStat = backdrop.querySelector('#rcpt-status');
-  const rcptTags = backdrop.querySelector('#rcpt-tags');
-
-  rcptBtn.onclick = () => rcptFile.click();
-
-  rcptFile.onchange = async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    rcptArea.style.display = 'block';
-    rcptProg.style.width   = '0%';
-    rcptTags.style.display = 'none';
-    rcptBtn.disabled       = true;
-
-    const onProg = (msg, pct) => {
-      rcptStat.textContent = msg;
-      rcptProg.style.width = Math.round((pct || 0) * 100) + '%';
-    };
-
-    try {
-      const { ocrReceipt, parseReceiptText } = await import('../receipt-ocr.js');
-      const text   = await ocrReceipt(file, onProg);
-      const parsed = parseReceiptText(text);
-
-      // Auto-fill form
-      if (parsed.vendor)      backdrop.querySelector('#pk-vendor').value = parsed.vendor;
-      if (parsed.date)        backdrop.querySelector('#pk-date').value   = parsed.date;
-      if (parsed.totalAmount) {
-        backdrop.querySelector('#pk-amount').value = String(parsed.totalAmount).replace('.', ',');
-        backdrop.querySelector('input[name="pk-ie"][value="incl"]').checked = true;
-      }
-      if (parsed.vatRate !== null) backdrop.querySelector('#pk-vat').value = String(parsed.vatRate);
-      if (parsed.category)         backdrop.querySelector('#pk-cat').value = parsed.category;
-      refreshPurchaseCalc(backdrop);
-
-      // Show found tags
-      const tags = [
-        parsed.vendor      && `${icon('building')} ${parsed.vendor}`,
-        parsed.totalAmount && `${icon('euro')} ${parsed.totalAmount.toFixed(2).replace('.',',')}`,
-        parsed.vatRate     && `${icon('clipboard')} BTW ${parsed.vatRate}%`,
-        parsed.date        && `${icon('calendar')} ${parsed.date}`,
-      ].filter(Boolean);
-
-      rcptProg.style.width   = '100%';
-      rcptStat.textContent   = tags.length ? '✓ Gevonden' : 'Controleer de velden hieronder';
-      rcptTags.style.display = 'flex';
-      rcptTags.innerHTML     = tags.length
-        ? tags.map(t => `<span class="rcpt-tag">${t}</span>`).join('')
-        : `<span class="rcpt-tag" style="color:var(--text-dim)">Niets gevonden — vul zelf in</span>`;
-
-    } catch (ex) {
-      rcptStat.textContent   = (ex.message || 'Scan mislukt');
-      rcptTags.style.display = 'flex';
-      rcptTags.innerHTML     = `<span class="rcpt-tag" style="color:var(--danger)">Vul het bonnetje handmatig in</span>`;
-    } finally {
-      rcptBtn.disabled = false;
-    }
+// ─── CREDITFACTUUR ────────────────────────────────────────────────────────────
+// Zelfde regels met een min ervoor en een eigen volgnummer. Stond de factuur nog open,
+// dan vallen beide tegen elkaar weg; was hij betaald, dan blijft de credit open tot je terugbetaalt.
+async function createCredit(inv) {
+  const bedrijf = ADMINS[inv.adminId || 'taxi'] || ADMINS.taxi, today = ymd(), neg = v => v ? round2(-v) : 0;
+  const open = inv.status !== 'betaald';
+  const credit = {
+    ...cleanInv(inv), id: uid(), number: await nextInvoiceNumber(bedrijf, today), date: today, dueDate: addDays(today, bedrijf.termijn),
+    lines: (inv.lines || []).map(l => ({ ...l, qty: l.qty != null ? neg(l.qty) : l.qty, amountExcl: neg(l.amountExcl), vatAmount: neg(l.vatAmount), amountIncl: neg(l.amountIncl) })),
+    totalExcl: neg(inv.totalExcl), totalVat: neg(inv.totalVat), totalIncl: neg(inv.totalIncl),
+    creditOf: inv.id, creditOfNumber: inv.number, status: open ? 'betaald' : 'open', paidAt: open ? today : undefined, sentAt: undefined, note: '',
   };
-
-  backdrop.querySelector('#pk-form').onsubmit = async e => {
-    e.preventDefault();
-    const vendor = backdrop.querySelector('#pk-vendor').value.trim();
-    const raw    = parseAmount(backdrop.querySelector('#pk-amount').value);
-    if (!vendor) { err('Vul een leverancier in'); return; }
-    if (!raw || isNaN(raw) || raw <= 0) { err('Vul een geldig bedrag in'); return; }
-
-    const vatRate = parseInt(backdrop.querySelector('#pk-vat').value);
-    const isIncl  = backdrop.querySelector('input[name="pk-ie"]:checked')?.value === 'incl';
-    const { amountExcl, vatAmount, amountIncl } = calcVat(raw, vatRate, isIncl);
-
-    await add('purchase_invoices', {
-      id:            uid(),
-      adminId:       bedrijf.id,
-      date:          backdrop.querySelector('#pk-date').value,
-      vendor,
-      description:   backdrop.querySelector('#pk-desc').value.trim(),
-      category:      backdrop.querySelector('#pk-cat').value,
-      invoiceNumber: backdrop.querySelector('#pk-invnr').value.trim(),
-      amountIncl, amountExcl, vatRate, vatAmount,
-    });
-
-    ok(`Kosten ${vendor} geboekt ✓`);
-    backdrop.remove();
-    render(container);
-  };
+  await add('invoices', credit);
+  await put('invoices', { ...cleanInv(inv), creditedBy: credit.id, creditedByNumber: credit.number, ...(open ? { status: 'betaald', paidAt: today, settledByCredit: true } : {}) });
+  return credit;
 }
 
-function refreshPurchaseCalc(backdrop) {
-  const calcEl  = backdrop.querySelector('#pk-calc');
-  if (!calcEl) return;
-  const raw     = parseAmount(backdrop.querySelector('#pk-amount').value);
-  const vatRate = parseInt(backdrop.querySelector('#pk-vat').value) || 0;
-  const isIncl  = backdrop.querySelector('input[name="pk-ie"]:checked')?.value === 'incl';
-  if (!raw || isNaN(raw) || raw <= 0) { calcEl.style.display = 'none'; return; }
-  const { amountExcl, vatAmount, amountIncl } = calcVat(raw, vatRate, isIncl);
-  calcEl.style.display = 'block';
-  calcEl.innerHTML = `
-    <div class="bk-calc-row"><span>Excl. BTW</span><span>${fmtMoney(amountExcl)}</span></div>
-    <div class="bk-calc-row"><span>BTW ${vatRate}% (aftrekbaar)</span><span style="color:var(--ok)">${fmtMoney(vatAmount)}</span></div>
-    <div class="bk-calc-row bk-calc-total"><span>Totaal incl.</span><span class="money" style="color:var(--danger)">${fmtMoney(amountIncl)}</span></div>
-  `;
-}
-
-// ─── NIEUWE KM MODAL ─────────────────────────────────────────────────────────
-
-function openNewKmModal(container) {
-  const bedrijf  = getAdmin(container);
-  const todayStr = ymd();
-  const backdrop = document.createElement('div');
-  backdrop.className = 'modal-backdrop';
-  backdrop.innerHTML = `
-    <div class="modal bk-modal">
-      <button type="button" class="modal-close" id="km-x">×</button>
-      <h2 style="margin:0 0 16px">Rit registreren</h2>
-      <form id="km-form" autocomplete="off">
-        <div class="bk-form-section">
-          <div class="bk-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l1.5-4.2A2 2 0 0 1 8.4 7.4h7.2a2 2 0 0 1 1.9 1.4L19 13"/><rect x="3.6" y="12.8" width="16.8" height="4" rx="1.2"/><circle cx="7.4" cy="18" r="1.4"/><circle cx="16.6" cy="18" r="1.4"/></svg>Ritgegevens</div>
-          <label>Datum *</label>
-          <input id="km-date" type="date" value="${todayStr}" required />
-          <label>Van *</label>
-          <input id="km-from" type="text" placeholder="bijv. Amsterdam Centrum" required />
-          <label>Naar *</label>
-          <input id="km-to" type="text" placeholder="bijv. Schiphol" required />
-          <label>Kilometers *</label>
-          <input id="km-km" type="text" inputmode="decimal" placeholder="18" required />
-          <label>Doel</label>
-          <input id="km-purpose" type="text" placeholder="bijv. Klantvervoer, Inkoop, Bank" />
-          <label style="margin-top:12px;display:flex;align-items:center;gap:10px;cursor:pointer">
-            <input type="checkbox" id="km-private" style="width:auto;min-width:unset" />
-            Privérit (niet aftrekbaar)
-          </label>
-          <div id="km-preview" class="bk-calc-preview" style="display:none;margin-top:10px"></div>
-        </div>
-        <button type="submit" class="btn block" style="margin-top:16px;padding:14px">Rit opslaan</button>
-      </form>
-    </div>
-  `;
-
-  document.body.appendChild(backdrop);
-  backdrop.querySelector('#km-x').onclick = () => backdrop.remove();
-  backdrop.addEventListener('click', e => { if (e.target === backdrop) backdrop.remove(); });
-
-  const previewKm = () => {
-    const km      = parseAmount(backdrop.querySelector('#km-km').value);
-    const preview = backdrop.querySelector('#km-preview');
-    const isPriv  = backdrop.querySelector('#km-private').checked;
-    if (!km || isNaN(km) || km <= 0 || isPriv) { preview.style.display = 'none'; return; }
-    preview.style.display = 'block';
-    preview.innerHTML = `<div class="bk-calc-row"><span>Aftrek (${km} km × €0,23)</span><span class="money" style="color:var(--ok)">${fmtMoney(km * KM_VERGOEDING)}</span></div>`;
-  };
-
-  backdrop.querySelector('#km-km').addEventListener('input', previewKm);
-  backdrop.querySelector('#km-private').addEventListener('change', previewKm);
-
-  backdrop.querySelector('#km-form').onsubmit = async e => {
-    e.preventDefault();
-    const km = parseAmount(backdrop.querySelector('#km-km').value);
-    if (!km || isNaN(km) || km <= 0) { err('Vul een geldig aantal km in'); return; }
-    const from = backdrop.querySelector('#km-from').value.trim();
-    const to   = backdrop.querySelector('#km-to').value.trim();
-    if (!from || !to) { err('Vul vertrek en bestemming in'); return; }
-
-    await add('km_log', {
-      id:        uid(),
-      adminId:   bedrijf.id,
-      date:      backdrop.querySelector('#km-date').value,
-      from, to, km,
-      purpose:   backdrop.querySelector('#km-purpose').value.trim(),
-      isPrivate: backdrop.querySelector('#km-private').checked,
-    });
-
-    ok(`${km} km geregistreerd ✓`);
-    backdrop.remove();
-    render(container);
-  };
-}
 
 // ─── DETAIL MODALS ────────────────────────────────────────────────────────────
 
 function openDetailModal(inv, container) {
-  const status = computeStatus(inv);
+  const status = computeStatus(inv), openAmt = inv.status !== 'betaald';
   const line   = inv.lines?.[0] || {};
 
   const backdrop = document.createElement('div');
@@ -2840,7 +1764,7 @@ function openDetailModal(inv, container) {
       <button type="button" class="modal-close" id="det-x">×</button>
       <div class="bk-detail-hd">
         <div>
-          <div class="bk-detail-label">Factuur</div>
+          <div class="bk-detail-label">${inv.creditOf ? 'Creditfactuur' : 'Factuur'}</div>
           <div class="bk-detail-num">${escapeHTML(inv.number || '—')}</div>
         </div>
         <span class="bk-status bk-status-${status}">${statusLabel(status)}</span>
@@ -2858,9 +1782,12 @@ function openDetailModal(inv, container) {
       <div class="bk-detail-block">
         <div class="bk-detail-label">Data</div>
         <div class="bk-detail-row"><span>Factuurdatum</span><span>${fmtDateLong(inv.date)}</span></div>
-        <div class="bk-detail-row"><span>Vervaldatum</span><span>${fmtDateLong(inv.dueDate)}</span></div>
+        ${inv.creditOf ? '' : `<div class="bk-detail-row"><span>Vervaldatum</span><span>${fmtDateLong(inv.dueDate)}</span></div>`}
         ${inv.sentAt  ? `<div class="bk-detail-row"><span>Verstuurd op</span><span>${fmtDateLong(new Date(inv.sentAt).toISOString().slice(0,10))}</span></div>` : ''}
-        ${inv.paidAt  ? `<div class="bk-detail-row"><span>Betaald op</span><span>${fmtDateLong(inv.paidAt)}</span></div>` : ''}
+        ${inv.paidAt  ? `<div class="bk-detail-row"><span>${status === 'verrekend' ? 'Verrekend' : 'Betaald'} op</span><span>${fmtDateLong(inv.paidAt)}</span></div>` : ''}
+        ${inv.creditOfNumber ? `<div class="bk-detail-row"><span>Credit op</span><span>${escapeHTML(inv.creditOfNumber)}</span></div>` : ''}
+        ${inv.creditedByNumber ? `<div class="bk-detail-row"><span>Gecrediteerd met</span><span>${escapeHTML(inv.creditedByNumber)}</span></div>` : ''}
+        ${(inv.adminId || 'taxi') === 'taxi' ? `<div class="bk-detail-row"><span>Inkomensbron</span><span>${escapeHTML(channel(inv.channel || 'factuur').label)}</span></div>` : ''}
       </div>
 
       <div class="bk-detail-block">
@@ -2884,14 +1811,15 @@ function openDetailModal(inv, container) {
 
       <button class="btn block bk-detail-send-btn" id="det-send">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:17px;height:17px"><path d="M20 4 11 13"/><path d="M20 4l-6 16-3.5-7.5L3 9z"/></svg>
-        Factuur versturen</button>
+        ${inv.creditOf ? 'Creditfactuur' : 'Factuur'} versturen</button>
       <div class="bk-detail-actions">
-        <button class="btn secondary bk-act" id="det-edit">Bewerken</button>
+        ${inv.creditOf || inv.creditedBy ? '' : '<button class="btn secondary bk-act" id="det-edit">Bewerken</button>'}
         <button class="btn secondary bk-act" id="det-pdf">PDF</button>
-        ${status !== 'betaald' ? `<button class="btn secondary bk-act bk-act-pay" id="det-paid">Betaald</button>` : ''}
+        ${openAmt ? `<button class="btn secondary bk-act bk-act-pay" id="det-paid">${inv.creditOf ? 'Terugbetaald' : 'Betaald'}</button>` : ''}
       </div>
-      ${status !== 'betaald' ? `<button class="btn secondary bk-act-wide" id="det-remind">Kopieer betalingsherinnering</button>` : ''}
-      <button class="btn secondary bk-act-wide bk-act-del" id="det-del">Verwijderen</button>
+      ${openAmt && !inv.creditOf ? `<button class="btn secondary bk-act-wide" id="det-remind">Kopieer betalingsherinnering</button>` : ''}
+      ${!inv.creditOf && !inv.creditedBy ? `<button class="btn secondary bk-act-wide" id="det-credit">Crediteren</button>` : ''}
+      ${inv.creditedBy ? '' : '<button class="btn secondary bk-act-wide bk-act-del" id="det-del">Verwijderen</button>'}
     </div>
   `;
 
@@ -2901,9 +1829,22 @@ function openDetailModal(inv, container) {
   backdrop.querySelector('#det-send').onclick  = () => { backdrop.remove(); openSendModal(inv, ADMINS[inv.adminId || 'taxi'] || ADMINS.taxi, container); };
   backdrop.querySelector('#det-pdf').onclick = async () => { backdrop.remove(); await sharePDF(inv, ADMINS[inv.adminId || 'taxi'] || ADMINS.taxi); };
 
-  backdrop.querySelector('#det-edit').onclick = () => {
+  const editBtn = backdrop.querySelector('#det-edit');
+  if (editBtn) editBtn.onclick = async () => {
+    if (inv.sentAt && !await confirmModal('Deze factuur is al naar de klant verstuurd. Een verstuurde factuur hoor je niet meer aan te passen: crediteer hem en maak een nieuwe.', { title: 'Toch bewerken?', confirmLabel: 'Toch bewerken' })) return;
     backdrop.remove();
     openInvoiceModal(container, { existingInv: inv });
+  };
+
+  const creditBtn = backdrop.querySelector('#det-credit');
+  if (creditBtn) creditBtn.onclick = async () => {
+    const paid = inv.status === 'betaald';
+    if (!await confirmModal(`Je maakt een creditfactuur van ${fmtMoney(-(inv.totalIncl || 0), true)} op ${inv.number}. ${paid ? 'De factuur was al betaald, dus dit bedrag betaal je terug aan de klant.' : 'De openstaande factuur vervalt daarmee.'}`, { title: 'Factuur crediteren?', confirmLabel: 'Creditfactuur maken' })) return;
+    const credit = await createCredit(inv);
+    ok(`Creditfactuur ${credit.number} gemaakt`);
+    backdrop.remove();
+    await render(container);
+    openDetailModal(credit, container);
   };
 
   const remindBtn = backdrop.querySelector('#det-remind');
@@ -2927,272 +1868,29 @@ function openDetailModal(inv, container) {
     };
   }
 
-  let delStep = 0;
-  backdrop.querySelector('#det-del').onclick = async function () {
-    if (delStep === 0) {
-      delStep = 1;
-      this.textContent = '⚠ Nogmaals tikken om definitief te verwijderen';
-      return;
-    }
+  const delBtn = backdrop.querySelector('#det-del');
+  if (delBtn) delBtn.onclick = async () => {
+    const sent = inv.sentAt || inv.status === 'betaald';
+    if (!await confirmModal(sent
+      ? 'Deze factuur is verstuurd of betaald. Verwijderen geeft een gat in je factuurnummers en dat mag niet zomaar. Gebruik liever Crediteren.'
+      : 'Is dit niet je laatste factuur, dan ontstaat er een gat in je factuurnummers. Crediteren voorkomt dat.', { title: `${inv.number} verwijderen?`, confirmLabel: 'Toch verwijderen', danger: true })) return;
     await del('invoices', inv.id);
+    if (inv.creditOf) {   // creditfactuur weg → het origineel herleeft
+      const o = (await all('invoices')).find(i => i.id === inv.creditOf);
+      if (o) { const { creditedBy, creditedByNumber, ...rest } = o; await put('invoices', { ...rest, ...(o.settledByCredit ? { status: 'open', paidAt: undefined, settledByCredit: undefined } : {}) }); }
+    }
     ok('Factuur verwijderd');
     backdrop.remove();
     render(container);
   };
 }
 
-function openPurchaseDetailModal(purchase, container) {
-  const cat = catInfo(purchase.category || 'overig');
-  const backdrop = document.createElement('div');
-  backdrop.className = 'modal-backdrop';
-  backdrop.innerHTML = `
-    <div class="modal bk-modal">
-      <button type="button" class="modal-close" id="pd-x">×</button>
-      <h2 style="margin:0 0 16px;display:flex;align-items:center;gap:8px">${icon(cat.icon)} ${escapeHTML(purchase.vendor || '—')}</h2>
-
-      <div class="bk-detail-block">
-        <div class="bk-detail-label">Kosten</div>
-        <div class="bk-detail-row"><span>Categorie</span><span>${cat.label}</span></div>
-        <div class="bk-detail-row"><span>Datum</span><span>${fmtDateLong(purchase.date)}</span></div>
-        ${purchase.description ? `<div class="bk-detail-row"><span>Omschrijving</span><span>${escapeHTML(purchase.description)}</span></div>` : ''}
-        ${purchase.invoiceNumber ? `<div class="bk-detail-row"><span>Factuurnr. leverancier</span><span>${escapeHTML(purchase.invoiceNumber)}</span></div>` : ''}
-      </div>
-
-      <div class="bk-detail-block">
-        <div class="bk-detail-label">Bedragen</div>
-        <div class="bk-detail-row"><span>Excl. BTW</span><span>${fmtMoney(purchase.amountExcl || 0)}</span></div>
-        <div class="bk-detail-row"><span>BTW ${purchase.vatRate || 0}% (aftrekbaar)</span><span style="color:var(--ok)">${fmtMoney(purchase.vatAmount || 0)}</span></div>
-        <div class="bk-detail-row bk-detail-total"><span>Totaal incl.</span><span class="money" style="color:var(--danger)">${fmtMoney(purchase.amountIncl || 0)}</span></div>
-      </div>
-
-      <button class="btn secondary bk-act-wide" id="pd-edit" style="margin-top:12px">Bewerken</button>
-      <button class="btn secondary bk-act-wide bk-act-del" id="pd-del">Verwijderen</button>
-    </div>
-  `;
-
-  document.body.appendChild(backdrop);
-  backdrop.querySelector('#pd-x').onclick = () => backdrop.remove();
-  backdrop.addEventListener('click', e => { if (e.target === backdrop) backdrop.remove(); });
-
-  backdrop.querySelector('#pd-edit').onclick = () => {
-    backdrop.remove();
-    openEditPurchaseModal(purchase, container);
-  };
-
-  let delStep = 0;
-  backdrop.querySelector('#pd-del').onclick = async function () {
-    if (delStep === 0) { delStep = 1; this.textContent = '⚠ Nogmaals tikken om te verwijderen'; return; }
-    await del('purchase_invoices', purchase.id);
-    ok('Kosten verwijderd');
-    backdrop.remove();
-    render(container);
-  };
-}
-
-function openEditPurchaseModal(purchase, container) {
-  const backdrop = document.createElement('div');
-  backdrop.className = 'modal-backdrop';
-  backdrop.innerHTML = `
-    <div class="modal bk-modal">
-      <button type="button" class="modal-close" id="epk-x">×</button>
-      <h2 style="margin:0 0 16px">Kosten bewerken</h2>
-      <form id="epk-form" autocomplete="off">
-        <div class="bk-form-section">
-          <div class="bk-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.5a2 2 0 0 1 2-2h5.2a2 2 0 0 1 1.4.6l6.4 6.4a1.8 1.8 0 0 1 0 2.5l-4.8 4.8a1.8 1.8 0 0 1-2.5 0L5.3 13.4A2 2 0 0 1 4 11.5z"/><circle cx="8.4" cy="9.4" r="1.1" fill="currentColor" stroke="none"/></svg>Kosten</div>
-          <label>Leverancier / winkel *</label>
-          <input id="epk-vendor" type="text" placeholder="bijv. Shell, Gamma, …" value="${escapeHTML(purchase.vendor || '')}" required />
-          <label>Omschrijving</label>
-          <input id="epk-desc" type="text" placeholder="bijv. Brandstof 13 juni" value="${escapeHTML(purchase.description || '')}" />
-          <label>Categorie</label>
-          <select id="epk-cat">
-            ${CATS.map(c => `<option value="${c.id}" ${purchase.category === c.id ? 'selected' : ''}>${c.label}</option>`).join('')}
-          </select>
-          <label>Bedrag *</label>
-          <div class="bk-amount-row">
-            <input id="epk-amount" type="text" inputmode="decimal" placeholder="80" value="${escapeHTML(String(purchase.amountIncl || ''))}" required />
-            <label class="bk-radio"><input type="radio" name="epk-ie" value="incl" checked /> Incl. BTW</label>
-            <label class="bk-radio"><input type="radio" name="epk-ie" value="excl" /> Excl. BTW</label>
-          </div>
-          <label style="margin-top:10px">BTW-tarief</label>
-          <select id="epk-vat">
-            <option value="21" ${(purchase.vatRate || 21) === 21 ? 'selected' : ''}>21% — standaard</option>
-            <option value="9"  ${purchase.vatRate === 9  ? 'selected' : ''}>9% — verlaagd</option>
-            <option value="0"  ${purchase.vatRate === 0  ? 'selected' : ''}>0% — geen BTW aftrek</option>
-          </select>
-          <div id="epk-calc" class="bk-calc-preview" style="display:none"></div>
-        </div>
-        <div class="bk-form-section">
-          <div class="bk-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5.2" width="16" height="14.6" rx="2"/><path d="M4 9.4h16"/><path d="M8 3.4v3.2"/><path d="M16 3.4v3.2"/></svg>Datum</div>
-          <label>Datum</label>
-          <input id="epk-date" type="date" value="${escapeHTML(purchase.date || ymd())}" required />
-          <label>Factuurnummer leverancier (optioneel)</label>
-          <input id="epk-invnr" type="text" placeholder="bijv. INV-2026-001" value="${escapeHTML(purchase.invoiceNumber || '')}" />
-        </div>
-        <button type="submit" class="btn block" style="margin-top:16px;padding:14px">Kosten opslaan</button>
-      </form>
-    </div>
-  `;
-
-  document.body.appendChild(backdrop);
-  backdrop.querySelector('#epk-x').onclick = () => backdrop.remove();
-  backdrop.addEventListener('click', e => { if (e.target === backdrop) backdrop.remove(); });
-
-  const refreshFn = () => {
-    const calcEl  = backdrop.querySelector('#epk-calc');
-    if (!calcEl) return;
-    const raw     = parseAmount(backdrop.querySelector('#epk-amount').value);
-    const vatRate = parseInt(backdrop.querySelector('#epk-vat').value) || 0;
-    const isIncl  = backdrop.querySelector('input[name="epk-ie"]:checked')?.value === 'incl';
-    if (!raw || isNaN(raw) || raw <= 0) { calcEl.style.display = 'none'; return; }
-    const { amountExcl, vatAmount, amountIncl } = calcVat(raw, vatRate, isIncl);
-    calcEl.style.display = 'block';
-    calcEl.innerHTML = `
-      <div class="bk-calc-row"><span>Excl. BTW</span><span>${fmtMoney(amountExcl)}</span></div>
-      <div class="bk-calc-row"><span>BTW ${vatRate}% (aftrekbaar)</span><span style="color:var(--ok)">${fmtMoney(vatAmount)}</span></div>
-      <div class="bk-calc-row bk-calc-total"><span>Totaal incl.</span><span class="money" style="color:var(--danger)">${fmtMoney(amountIncl)}</span></div>
-    `;
-  };
-  backdrop.querySelector('#epk-amount').addEventListener('input', refreshFn);
-  backdrop.querySelector('#epk-vat').addEventListener('input', refreshFn);
-  backdrop.querySelectorAll('input[name="epk-ie"]').forEach(r => r.addEventListener('change', refreshFn));
-  refreshFn();
-
-  backdrop.querySelector('#epk-form').onsubmit = async e => {
-    e.preventDefault();
-    const vendor = backdrop.querySelector('#epk-vendor').value.trim();
-    const raw    = parseAmount(backdrop.querySelector('#epk-amount').value);
-    if (!vendor) { err('Vul een leverancier in'); return; }
-    if (!raw || isNaN(raw) || raw <= 0) { err('Vul een geldig bedrag in'); return; }
-
-    const vatRate = parseInt(backdrop.querySelector('#epk-vat').value);
-    const isIncl  = backdrop.querySelector('input[name="epk-ie"]:checked')?.value === 'incl';
-    const { amountExcl, vatAmount, amountIncl } = calcVat(raw, vatRate, isIncl);
-
-    await put('purchase_invoices', {
-      ...purchase,
-      date:          backdrop.querySelector('#epk-date').value,
-      vendor,
-      description:   backdrop.querySelector('#epk-desc').value.trim(),
-      category:      backdrop.querySelector('#epk-cat').value,
-      invoiceNumber: backdrop.querySelector('#epk-invnr').value.trim(),
-      amountIncl, amountExcl, vatRate, vatAmount,
-    });
-
-    ok('Kosten bijgewerkt ✓');
-    backdrop.remove();
-    render(container);
-  };
-}
-
-function openKmDetailModal(k, container) {
-  const backdrop = document.createElement('div');
-  backdrop.className = 'modal-backdrop';
-  backdrop.innerHTML = `
-    <div class="modal bk-modal">
-      <button type="button" class="modal-close" id="kd-x">×</button>
-      <h2 style="margin:0 0 16px">${k.isPrivate ? icon('home') + ' Privérit' : icon('briefcase') + ' Zakelijke rit'}</h2>
-      <div class="bk-detail-block">
-        <div class="bk-detail-row"><span>Datum</span><span>${fmtDateLong(k.date)}</span></div>
-        <div class="bk-detail-row"><span>Van</span><span>${escapeHTML(k.from || '—')}</span></div>
-        <div class="bk-detail-row"><span>Naar</span><span>${escapeHTML(k.to || '—')}</span></div>
-        <div class="bk-detail-row"><span>Kilometers</span><span>${Number(k.km || 0).toLocaleString('nl-NL')} km</span></div>
-        ${k.purpose ? `<div class="bk-detail-row"><span>Doel</span><span>${escapeHTML(k.purpose)}</span></div>` : ''}
-        ${!k.isPrivate ? `<div class="bk-detail-row bk-detail-total"><span>Aftrek (€0,23/km)</span><span class="money" style="color:var(--ok)">${fmtMoney((Number(k.km) || 0) * KM_VERGOEDING)}</span></div>` : ''}
-      </div>
-      <button class="btn secondary bk-act-wide" id="kd-edit" style="margin-top:12px">Bewerken</button>
-      <button class="btn secondary bk-act-wide bk-act-del" id="kd-del">Verwijderen</button>
-    </div>
-  `;
-
-  document.body.appendChild(backdrop);
-  backdrop.querySelector('#kd-x').onclick = () => backdrop.remove();
-  backdrop.addEventListener('click', e => { if (e.target === backdrop) backdrop.remove(); });
-
-  backdrop.querySelector('#kd-edit').onclick = () => {
-    backdrop.remove();
-    openEditKmModal(k, container);
-  };
-
-  let delStep = 0;
-  backdrop.querySelector('#kd-del').onclick = async function () {
-    if (delStep === 0) { delStep = 1; this.textContent = '⚠ Nogmaals tikken om te verwijderen'; return; }
-    await del('km_log', k.id);
-    ok('Rit verwijderd');
-    backdrop.remove();
-    render(container);
-  };
-}
-
-function openEditKmModal(k, container) {
-  const backdrop = document.createElement('div');
-  backdrop.className = 'modal-backdrop';
-  backdrop.innerHTML = `
-    <div class="modal bk-modal">
-      <button type="button" class="modal-close" id="ekm-x">×</button>
-      <h2 style="margin:0 0 16px">Rit bewerken</h2>
-      <form id="ekm-form" autocomplete="off">
-        <div class="bk-form-section">
-          <div class="bk-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l1.5-4.2A2 2 0 0 1 8.4 7.4h7.2a2 2 0 0 1 1.9 1.4L19 13"/><rect x="3.6" y="12.8" width="16.8" height="4" rx="1.2"/><circle cx="7.4" cy="18" r="1.4"/><circle cx="16.6" cy="18" r="1.4"/></svg>Ritgegevens</div>
-          <label>Datum *</label>
-          <input id="ekm-date" type="date" value="${escapeHTML(k.date || ymd())}" required />
-          <label>Van *</label>
-          <input id="ekm-from" type="text" placeholder="bijv. Amsterdam Centrum" value="${escapeHTML(k.from || '')}" required />
-          <label>Naar *</label>
-          <input id="ekm-to" type="text" placeholder="bijv. Schiphol" value="${escapeHTML(k.to || '')}" required />
-          <label>Kilometers *</label>
-          <input id="ekm-km" type="text" inputmode="decimal" placeholder="18" value="${escapeHTML(String(k.km || ''))}" required />
-          <label>Doel</label>
-          <input id="ekm-purpose" type="text" placeholder="bijv. Klantvervoer, Inkoop, Bank" value="${escapeHTML(k.purpose || '')}" />
-          <label style="margin-top:12px;display:flex;align-items:center;gap:10px;cursor:pointer">
-            <input type="checkbox" id="ekm-private" style="width:auto;min-width:unset" ${k.isPrivate ? 'checked' : ''} />
-            Privérit (niet aftrekbaar)
-          </label>
-          <div id="ekm-preview" class="bk-calc-preview" style="display:none;margin-top:10px"></div>
-        </div>
-        <button type="submit" class="btn block" style="margin-top:16px;padding:14px">Rit opslaan</button>
-      </form>
-    </div>
-  `;
-
-  document.body.appendChild(backdrop);
-  backdrop.querySelector('#ekm-x').onclick = () => backdrop.remove();
-  backdrop.addEventListener('click', e => { if (e.target === backdrop) backdrop.remove(); });
-
-  const previewKm = () => {
-    const km      = parseAmount(backdrop.querySelector('#ekm-km').value);
-    const preview = backdrop.querySelector('#ekm-preview');
-    const isPriv  = backdrop.querySelector('#ekm-private').checked;
-    if (!km || isNaN(km) || km <= 0 || isPriv) { preview.style.display = 'none'; return; }
-    preview.style.display = 'block';
-    preview.innerHTML = `<div class="bk-calc-row"><span>Aftrek (${km} km × €0,23)</span><span class="money" style="color:var(--ok)">${fmtMoney(km * KM_VERGOEDING)}</span></div>`;
-  };
-  backdrop.querySelector('#ekm-km').addEventListener('input', previewKm);
-  backdrop.querySelector('#ekm-private').addEventListener('change', previewKm);
-  previewKm();
-
-  backdrop.querySelector('#ekm-form').onsubmit = async e => {
-    e.preventDefault();
-    const km = parseAmount(backdrop.querySelector('#ekm-km').value);
-    if (!km || isNaN(km) || km <= 0) { err('Vul een geldig aantal km in'); return; }
-    const from = backdrop.querySelector('#ekm-from').value.trim();
-    const to   = backdrop.querySelector('#ekm-to').value.trim();
-    if (!from || !to) { err('Vul vertrek en bestemming in'); return; }
-
-    await put('km_log', {
-      ...k,
-      date:      backdrop.querySelector('#ekm-date').value,
-      from, to, km,
-      purpose:   backdrop.querySelector('#ekm-purpose').value.trim(),
-      isPrivate: backdrop.querySelector('#ekm-private').checked,
-    });
-
-    ok('Rit bijgewerkt ✓');
-    backdrop.remove();
-    render(container);
-  };
-}
 
 // ─── PDF / VERZENDEN ─────────────────────────────────────────────────────────
+
+const creditText = (inv) => inv.status === 'betaald'
+  ? `Dit bedrag is verrekend met factuur ${inv.creditOfNumber || ''}. U hoeft niets te betalen.`
+  : `Dit bedrag betalen wij aan u terug. Deze creditfactuur hoort bij factuur ${inv.creditOfNumber || ''}.`;
 
 function generateInvoiceHTML(inv, bedrijf) {
   const _fallbackLine = { description: bedrijf?.defaultDesc || 'Vervoersdienst', vatRate: bedrijf?.defaultVat ?? 9, amountExcl: inv.totalExcl || 0, vatAmount: inv.totalVat || 0, amountIncl: inv.totalIncl || 0 };
@@ -3277,11 +1975,11 @@ function generateInvoiceHTML(inv, bedrijf) {
       </div>
     </div>
     <div style="text-align:right">
-      <div class="inv-title">FACTUUR</div>
+      <div class="inv-title"${inv.creditOf ? ' style="font-size:22px"' : ''}>${inv.creditOf ? 'CREDITFACTUUR' : 'FACTUUR'}</div>
       <div class="inv-meta">
         Nummer: <strong>${escapeHTML(inv.number || '—')}</strong><br>
         Datum: <strong>${fmtDateLong(inv.date)}</strong><br>
-        Vervaldatum: <strong>${fmtDateLong(inv.dueDate)}</strong>
+        ${inv.creditOf ? `Credit op: <strong>${escapeHTML(inv.creditOfNumber || '')}</strong>` : `Vervaldatum: <strong>${fmtDateLong(inv.dueDate)}</strong>`}
         ${inv.period ? `<br>Periode: <strong>${escapeHTML(inv.period)}</strong>` : ''}
         ${inv.reference ? `<br>Kenmerk: <strong>${escapeHTML(inv.reference)}</strong>` : ''}
       </div>
@@ -3317,14 +2015,14 @@ function generateInvoiceHTML(inv, bedrijf) {
   <div class="totals">
     <div class="t-row"><span>Subtotaal excl. BTW</span><span>${fmtMoneyPDF(inv.totalExcl || 0)}</span></div>
     ${vatRows.map(([rate, excl, vat]) => `<div class="t-row"><span>BTW ${rate}%${vatRows.length > 1 ? ` over ${fmtMoneyPDF(excl)}` : ''}</span><span>${fmtMoneyPDF(vat)}</span></div>`).join('')}
-    <div class="t-grand"><span>Te betalen</span><span>${fmtMoneyPDF(inv.totalIncl || 0)}</span></div>
+    <div class="t-grand"><span>${inv.creditOf ? 'Credit' : 'Te betalen'}</span><span>${fmtMoneyPDF(inv.totalIncl || 0)}</span></div>
   </div>
   </div>
   <div class="pay-box"><div class="pay-wrap"><div>
-    Gelieve het bedrag van <strong>${fmtMoneyPDF(inv.totalIncl || 0)}</strong> vóór <strong>${fmtDateLong(inv.dueDate)}</strong> over te maken naar:<br>
+    ${inv.creditOf ? `${escapeHTML(creditText(inv))}` : `Gelieve het bedrag van <strong>${fmtMoneyPDF(inv.totalIncl || 0)}</strong> vóór <strong>${fmtDateLong(inv.dueDate)}</strong> over te maken naar:<br>
     <span class="pay-iban">${escapeHTML(ibanFmt)}</span> — t.n.v. ${escapeHTML(bedrijf.naam)}<br>
     ${bedrijf.bic ? `BIC: <strong>${escapeHTML(bedrijf.bic)}</strong><br>` : ''}
-    o.v.v. factuurnummer <strong>${escapeHTML(inv.number || '')}</strong>
+    o.v.v. factuurnummer <strong>${escapeHTML(inv.number || '')}</strong>`}
   </div>${qrPayload ? `<div class="pay-qr">${qrSvg(qrPayload, 104)}Scan met uw bank-app</div>` : ''}</div></div>
   <div class="footer">
     <span>${escapeHTML(bedrijf.naam)} · KvK ${escapeHTML(bedrijf.kvk)} · BTW ${escapeHTML(bedrijf.btw)}</span>
@@ -3355,81 +2053,8 @@ function printInvoice(inv, bedrijf) {
 
 // ── PDF generatie via jsPDF (lazy) ───────────────────────────────────────────
 
-let _jsPdfLoading = null;
-function loadJsPdf() {
-  if (window.jspdf?.jsPDF) return Promise.resolve(window.jspdf.jsPDF);
-  if (_jsPdfLoading) return _jsPdfLoading;
-  _jsPdfLoading = new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js';
-    s.onload  = () => { _jsPdfLoading = null; resolve(window.jspdf.jsPDF); };
-    s.onerror = () => { _jsPdfLoading = null; reject(new Error('PDF-bibliotheek kon niet laden — controleer je internetverbinding')); };
-    document.head.appendChild(s);
-  });
-  return _jsPdfLoading;
-}
-
-// Vector-logo (geen afbeelding nodig) — taxi-badge of blad, in accentkleur
-function drawCompanyLogo(doc, bedrijf, x, y, s, TAUPE, DARK) {
-  // Afgeronde badge in accentkleur
-  doc.setFillColor(...TAUPE);
-  doc.roundedRect(x, y, s, s, s * 0.17, s * 0.17, 'F');
-
-  const glyph = bedrijf.logoGlyph || (bedrijf.id === 'olijfolie' ? 'leaf' : 'taxi');
-
-  if (glyph === 'taxi') {
-    // Witte taxi-silhouet
-    doc.setFillColor(255, 255, 255);
-    doc.roundedRect(x + s * 0.30, y + s * 0.24, s * 0.40, s * 0.18, 0.5, 0.5, 'F'); // dak
-    doc.roundedRect(x + s * 0.15, y + s * 0.40, s * 0.70, s * 0.26, 0.9, 0.9, 'F'); // body
-    // Dambord-streep (taupe blokjes op de body)
-    doc.setFillColor(...TAUPE);
-    const cw = s * 0.075, cby = y + s * 0.46;
-    for (let i = 0; i < 3; i++) doc.rect(x + s * 0.31 + i * cw * 1.5, cby, cw, cw, 'F');
-    // Wielen (donker) met witte naaf
-    const wy = y + s * 0.70, r = s * 0.105;
-    doc.setFillColor(...DARK);
-    doc.circle(x + s * 0.33, wy, r, 'F');
-    doc.circle(x + s * 0.67, wy, r, 'F');
-    doc.setFillColor(255, 255, 255);
-    doc.circle(x + s * 0.33, wy, r * 0.42, 'F');
-    doc.circle(x + s * 0.67, wy, r * 0.42, 'F');
-  } else if (glyph === 'ball') {
-    // Bal-silhouet: witte bal met vijfhoek + naden in accentkleur
-    const cx = x + s / 2, cy = y + s / 2, r = s * 0.32;
-    doc.setFillColor(255, 255, 255);
-    doc.circle(cx, cy, r, 'F');
-    const pts = [0, 1, 2, 3, 4].map(i => {
-      const a = -Math.PI / 2 + i * 2 * Math.PI / 5;
-      return [cx + Math.cos(a) * r * 0.42, cy + Math.sin(a) * r * 0.42, cx + Math.cos(a) * r, cy + Math.sin(a) * r];
-    });
-    doc.setFillColor(...TAUPE);
-    doc.setDrawColor(...TAUPE); doc.setLineWidth(0.35);
-    doc.lines(pts.slice(1).map((p, i) => [p[0] - pts[i][0], p[1] - pts[i][1]]), pts[0][0], pts[0][1], [1, 1], 'FD', true);
-    pts.forEach(p => doc.line(p[0], p[1], p[2], p[3]));
-  } else if (glyph === 'letter') {
-    // Monogram: eerste letter van de naam in wit
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(s * 2.2);
-    doc.setTextColor(255, 255, 255);
-    doc.text((bedrijf.naam || bedrijf.label || '?').charAt(0).toUpperCase(), x + s / 2, y + s * 0.72, { align: 'center' });
-  } else {
-    // Blad-silhouet voor olijfolie
-    doc.setFillColor(255, 255, 255);
-    doc.ellipse(x + s * 0.5, y + s * 0.5, s * 0.17, s * 0.31, 'F');
-    doc.setDrawColor(...TAUPE); doc.setLineWidth(0.45);
-    doc.line(x + s * 0.5, y + s * 0.24, x + s * 0.5, y + s * 0.74);
-  }
-}
-
 async function generateInvoicePDF(inv, bedrijf) {
-  const JsPDF = await loadJsPdf();
-  const doc    = new JsPDF({ unit: 'mm', format: 'a4' });
-  // Alle tekst door pdfText(): de standaardfonts kunnen alleen WinAnsi-tekens tonen
-  const _text  = doc.text.bind(doc);
-  doc.text = (t, ...rest) => _text(Array.isArray(t) ? t.map(pdfText) : pdfText(t), ...rest);
-  const _split = doc.splitTextToSize.bind(doc);
-  doc.splitTextToSize = (t, w, o) => _split(pdfText(t), w, o);
+  const doc = await newPdf();
   doc.setProperties({
     title:   pdfText(`Factuur ${inv.number || ''}`),
     subject: pdfText(`Factuur ${inv.number || ''} - ${inv.client?.name || ''}`),
@@ -3466,11 +2091,11 @@ async function generateInvoicePDF(inv, bedrijf) {
   doc.text([bedrijf.adres, bedrijf.postcode, `KvK: ${bedrijf.kvk}   BTW: ${bedrijf.btw}`, `IBAN: ${fmtIBAN(bedrijf.iban)}`].join('\n'), L, 28, { lineHeightFactor: 1.6 });
 
   // ── "FACTUUR" + meta rechts ──
-  font('bold', 28, TAUPE);
-  doc.text('FACTUUR', R, 18, { align: 'right' });
+  font('bold', inv.creditOf ? 20 : 28, TAUPE);
+  doc.text(inv.creditOf ? 'CREDITFACTUUR' : 'FACTUUR', R, 18, { align: 'right' });
 
   let mY = 27;
-  const metaRows = [['Nummer:', inv.number || '—'], ['Datum:', fmtDateLong(inv.date)], ['Vervaldatum:', fmtDateLong(inv.dueDate)]];
+  const metaRows = [['Nummer:', inv.number || '—'], ['Datum:', fmtDateLong(inv.date)], inv.creditOf ? ['Credit op:', inv.creditOfNumber || ''] : ['Vervaldatum:', fmtDateLong(inv.dueDate)]];
   if (inv.period)    metaRows.push(['Periode:', inv.period]);
   if (inv.reference) metaRows.push(['Kenmerk:', inv.reference]);
   if (metaRows.length > 3) mY = 25;
@@ -3554,7 +2179,7 @@ async function generateInvoicePDF(inv, bedrijf) {
     font('bold', 8, DARK);
     doc.text(bedrijf.naam, L, 11);
     font('normal', 8, DIM);
-    doc.text(`Factuur ${inv.number || ''} (vervolg)`, R, 11, { align: 'right' });
+    doc.text(`${inv.creditOf ? 'Creditfactuur' : 'Factuur'} ${inv.number || ''} (vervolg)`, R, 11, { align: 'right' });
     rowEndY = withTableHead ? drawTableHead(15) : 15;
   };
 
@@ -3614,7 +2239,7 @@ async function generateInvoicePDF(inv, bedrijf) {
     ['Subtotaal excl. BTW', fmtMoneyPDF(inv.totalExcl || 0)],
     ...vatRows.map(([rate, excl, vat]) => [multiVat ? `BTW ${rate}% over ${fmtMoneyPDF(excl)}` : `BTW ${rate}%`, fmtMoneyPDF(vat)]),
   ];
-  const pBoxH    = qrPayload ? 36 : (bedrijf.bic ? 30 : 24);
+  const pBoxH    = inv.creditOf ? 14 : qrPayload ? 36 : (bedrijf.bic ? 30 : 24);
   const TOTALS_H = 9 + totRows.length * 5.5 + 6 + 12 + pBoxH + 2;
   if (rowEndY + TOTALS_H > PAGE_H - FOOT_H - 2) _newPage(false);   // alleen totalen → geen lege tabelkop
 
@@ -3627,7 +2252,7 @@ async function generateInvoicePDF(inv, bedrijf) {
   doc.setDrawColor(...TAUPE); doc.setLineWidth(0.8); doc.line(totX, tTY + 1, R, tTY + 1);
   tTY += 6;
   font('bold', 13, DARK);
-  doc.text('Te betalen', totX, tTY);
+  doc.text(inv.creditOf ? 'Credit' : 'Te betalen', totX, tTY);
   font('bold', 14, TAUPE);
   doc.text(fmtMoneyPDF(inv.totalIncl || 0), R, tTY, { align: 'right' });
 
@@ -3651,6 +2276,8 @@ async function generateInvoicePDF(inv, bedrijf) {
   doc.setFillColor(...TAUPE);
   doc.rect(L, pY, 3, pBoxH, 'F');
   font('normal', 9, MED);
+  if (inv.creditOf) doc.text(creditText(inv), L + 7, pY + 8.5);
+  else {
   doc.text(`Gelieve ${fmtMoneyPDF(inv.totalIncl || 0)} vóór ${fmtDateLong(inv.dueDate)} over te maken naar:`, L + 7, pY + 7);
   font('bold', 11, DARK);
   doc.text(fmtIBAN(bedrijf.iban), L + 7, pY + 14);
@@ -3659,6 +2286,7 @@ async function generateInvoicePDF(inv, bedrijf) {
   if (bedrijf.bic) {
     doc.setTextColor(...DIM);
     doc.text(`BIC: ${bedrijf.bic}`, L + 7, pY + 26);
+  }
   }
   // Betaal-QR (EPC/SEPA) rechts in het betaalvak — vector, dus scherp bij printen
   if (qrPayload) {
@@ -3694,17 +2322,8 @@ async function generateInvoicePDF(inv, bedrijf) {
 async function sharePDF(inv, bedrijf) {
   if (!bedrijf) bedrijf = ADMINS[inv.adminId || 'taxi'] || ADMINS.taxi;
   try {
-    const blob     = await generateInvoicePDF(inv, bedrijf);
-    const filename = `${inv.number || 'factuur'}.pdf`;
-    const file     = new File([blob], filename, { type: 'application/pdf' });
-    if (navigator.canShare?.({ files: [file] })) {
-      await navigator.share({ title: `Factuur ${inv.number}`, files: [file] });
-    } else {
-      const url = URL.createObjectURL(blob);
-      Object.assign(document.createElement('a'), { href: url, download: filename }).click();
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
-      ok('PDF opgeslagen ✓');
-    }
+    const blob = await generateInvoicePDF(inv, bedrijf);
+    if (await shareFile(blob, `${inv.number || 'factuur'}.pdf`, `Factuur ${inv.number}`) === 'opgeslagen') ok('Pdf opgeslagen');
   } catch (e) {
     if (e.name !== 'AbortError') err('PDF: ' + (e.message || 'Onbekende fout'));
   }
@@ -3825,19 +2444,20 @@ function openSendModal(inv, bedrijf, container) {
   const ibanFmt     = fmtIBAN(bedrijf.iban);
 
   const SUBJECTS = {
-    normaal:     `Factuur ${inv.number} — ${bedrijf.naam}`,
+    normaal:     `${inv.creditOf ? 'Creditfactuur' : 'Factuur'} ${inv.number} — ${bedrijf.naam}`,
     herinnering: `Herinnering: Factuur ${inv.number} — ${bedrijf.naam}`,
     aanmaning:   `Aanmaning: Factuur ${inv.number} — ${bedrijf.naam}`,
   };
 
   const MESSAGES = {
-    normaal:     `Geachte ${clientName || 'relatie'},\n\nHierbij ontvangt u factuur ${inv.number}${inv.kind === 'lessen' && inv.period ? ` voor de werkzaamheden in ${inv.period.toLowerCase()}` : ''} van ${fmtMoney(inv.totalIncl || 0, true)}. Wij verzoeken u het bedrag vóór ${fmtDateLong(inv.dueDate)} over te maken. De betaalgegevens staan hieronder en in de bijgevoegde PDF.\n\nMet vriendelijke groet,\n${bedrijf.naam}`,
+    normaal: inv.creditOf ? `Geachte ${clientName || 'relatie'},\n\nHierbij ontvangt u creditfactuur ${inv.number} van ${fmtMoney(inv.totalIncl || 0, true)} bij factuur ${inv.creditOfNumber}. ${creditText(inv)}\n\nMet vriendelijke groet,\n${bedrijf.naam}` : `Geachte ${clientName || 'relatie'},\n\nHierbij ontvangt u factuur ${inv.number}${inv.kind === 'lessen' && inv.period ? ` voor de werkzaamheden in ${inv.period.toLowerCase()}` : ''} van ${fmtMoney(inv.totalIncl || 0, true)}. Wij verzoeken u het bedrag vóór ${fmtDateLong(inv.dueDate)} over te maken. De betaalgegevens staan hieronder en in de bijgevoegde PDF.\n\nMet vriendelijke groet,\n${bedrijf.naam}`,
     herinnering: `Geachte ${clientName || 'relatie'},\n\nWij willen u vriendelijk herinneren dat factuur ${inv.number} van ${fmtMoney(inv.totalIncl || 0, true)} op ${fmtDateLong(inv.dueDate)} betaald diende te zijn.\n\nHebt u al betaald? Dan kunt u deze herinnering als niet verzonden beschouwen.\n\nMet vriendelijke groet,\n${bedrijf.naam}`,
     aanmaning:   `Geachte ${clientName || 'relatie'},\n\nOndanks onze eerdere herinnering staat factuur ${inv.number} van ${fmtMoney(inv.totalIncl || 0, true)} nog steeds open. Wij verzoeken u dringend het verschuldigde bedrag binnen 7 dagen te voldoen.\n\nMet vriendelijke groet,\n${bedrijf.naam}`,
   };
 
-  const waText = encodeURIComponent(
-    `Hallo${clientName ? ' ' + clientName : ''}, hierbij de factuurgegevens van ${bedrijf.naam}:\n\nFactuur: ${inv.number}\nBedrag: ${fmtMoney(inv.totalIncl || 0, true)}\nVervaldatum: ${fmtDateLong(inv.dueDate)}\n\nBetalen via:\nIBAN: ${ibanFmt}${bedrijf.bic ? '\nBIC: ' + bedrijf.bic : ''}\nt.n.v. ${bedrijf.naam}\no.v.v. ${inv.number}\n\nBedankt!`
+  const waText = encodeURIComponent(inv.creditOf
+    ? `Hallo${clientName ? ' ' + clientName : ''}, hierbij creditfactuur ${inv.number} van ${fmtMoney(inv.totalIncl || 0, true)} bij factuur ${inv.creditOfNumber}. ${creditText(inv)}`
+    : `Hallo${clientName ? ' ' + clientName : ''}, hierbij de factuurgegevens van ${bedrijf.naam}:\n\nFactuur: ${inv.number}\nBedrag: ${fmtMoney(inv.totalIncl || 0, true)}\nVervaldatum: ${fmtDateLong(inv.dueDate)}\n\nBetalen via:\nIBAN: ${ibanFmt}${bedrijf.bic ? '\nBIC: ' + bedrijf.bic : ''}\nt.n.v. ${bedrijf.naam}\no.v.v. ${inv.number}\n\nBedankt!`
   );
 
   const configured = gmailConfigured();
@@ -3871,7 +2491,7 @@ function openSendModal(inv, bedrijf, container) {
 
       <div class="bk-sf-row">
         <label class="bk-sf-label">Verstuur als</label>
-        <select id="snd-type" class="bk-sf-input">
+        <select id="snd-type" class="bk-sf-input" ${inv.creditOf ? 'disabled' : ''}>
           <option value="normaal">Normaal</option>
           <option value="herinnering">Herinnering</option>
           <option value="aanmaning">Aanmaning</option>

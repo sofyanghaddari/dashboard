@@ -1,26 +1,14 @@
 import { all } from '../db.js';
 import { icon } from '../icons.js';
 import { fmtMoney, ymd, escapeHTML } from '../utils.js';
-
-function calcYearlyTaxiCosts(year) {
-  try {
-    const exp = JSON.parse(localStorage.getItem('taxiExpenses') || '[]');
-    return exp.reduce((s, e) => {
-      const amt = Number(e.amount) || 0;
-      if (e.frequency === 'eenmalig') {
-        if (e.date && new Date(e.date).getFullYear() === year) return s + amt;
-        return s;
-      }
-      if (e.frequency === 'weekly') return s + amt * 52;
-      return s + amt * 12; // monthly default
-    }, 0);
-  } catch { return 0; }
-}
+import { loadBooks } from '../books-data.js';
+import { perDay, buildLedger, profitLoss } from '../ledger.js';
 
 export async function openYearReview() {
-  const [rides, hizb, cards, todos] = await Promise.all([
-    all('rides'), all('hizb_log'), all('cards'), all('todos'),
+  const [data, hizb, cards, todos] = await Promise.all([
+    loadBooks(), all('hizb_log'), all('cards'), all('todos'),
   ]);
+  const rides = perDay(data.rides);
   const now = new Date();
   const year = now.getFullYear();
   const isYear = (d) => new Date(d).getFullYear() === year;
@@ -30,9 +18,7 @@ export async function openYearReview() {
   const yCards = cards.filter(c => c.createdAt && isYear(c.createdAt));
   const yTodos = todos.filter(t => t.completedAt && isYear(t.completedAt));
 
-  const bruto = yRides.reduce((s, r) => s + Number(r.amount || 0), 0);
-  const uitgaven = calcYearlyTaxiCosts(year);
-  const netto = bruto - uitgaven;
+  const ontvangen = yRides.reduce((s, r) => s + r.amount, 0), pl = profitLoss(buildLedger(data, year));
 
   // Beste maand
   const byMonth = {};
@@ -56,13 +42,14 @@ export async function openYearReview() {
       <button type="button" class="modal-close" id="yr-x" aria-label="Sluiten">×</button>
       <h2 style="display:flex;align-items:center;gap:8px">${icon('stats')} Jaaroverzicht ${year}</h2>
       <div class="card accent-card">
-        <p class="muted" style="font-size:.85rem">Bruto inkomen</p>
-        <p class="big-money">${fmtMoney(bruto)}</p>
-        <p>Kosten: <b>${fmtMoney(uitgaven)}</b> · Netto: <b class="money">${fmtMoney(netto)}</b></p>
+        <p class="muted" style="font-size:.85rem">Winst vóór belasting, excl. btw</p>
+        <p class="big-money">${fmtMoney(pl.winst)}</p>
+        <p>Omzet: <b>${fmtMoney(pl.omzetTotal)}</b> · Kosten: <b>${fmtMoney(pl.kostenTotal)}</b></p>
+        <p class="muted" style="font-size:.85rem">Per dag genoteerd: ${fmtMoney(ontvangen)}</p>
       </div>
       <div class="card">
         <h3 style="display:flex;align-items:center;gap:7px">${icon('taxi')} Taxi</h3>
-        <p>Inkomen-dagen: <b>${yRides.length}</b></p>
+        <p>Gewerkte dagen: <b>${yRides.length}</b></p>
         ${bestMonth ? `<p>${icon('trophy')} Beste maand: <b>${escapeHTML(months[+bestMonth[0]])}</b> (<b class="money">${fmtMoney(bestMonth[1])}</b>)</p>` : ''}
         ${yRides.length > 0 ? `<p>${icon('calendar')} Beste weekdag: <b>${wdNames[bestWd]}</b></p>` : ''}
       </div>

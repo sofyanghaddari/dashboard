@@ -1,9 +1,11 @@
 // Patroon-detectie zonder AI — pure data-analyse
+import { perDay } from './ledger.js';
 import { ymd, fmtMoney } from './utils.js';
 
 const DAY_NAMES_NL = ['zondag','maandag','dinsdag','woensdag','donderdag','vrijdag','zaterdag'];
 
-export function detectInsights(rides, hizb) {
+export function detectInsights(allRides, hizb) {
+  const rides = perDay(allRides);   // één bedrag per dag, niet per bron
   const out = [];
   if (rides.length < 7 && hizb.length < 7) return out;
 

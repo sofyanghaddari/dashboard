@@ -2,6 +2,8 @@ import { all } from '../db.js';
 import { icon } from '../icons.js';
 import { ymd, escapeHTML, fmtMoney as fmtMoneyUtil } from '../utils.js';
 import { mountMonthOverview } from '../month-overview.js';
+import { loadBooks } from '../books-data.js';
+import { perDay, monthly, buildLedger } from '../ledger.js';
 
 export async function render(container) {
   const period = container.dataset.statsPeriod || '30';
@@ -25,14 +27,13 @@ export async function render(container) {
     btn.onclick = () => { container.dataset.statsPeriod = btn.dataset.p; render(container); };
   });
 
-  const [rides, hizbLog, cards, todos, purchases, invoices] = await Promise.all([
-    all('rides').catch(() => []),
+  const [data, hizbLog, cards, todos] = await Promise.all([
+    loadBooks(),
     all('hizb_log').catch(() => []),
     all('cards').catch(() => []),
     all('todos').catch(() => []),
-    all('purchase_invoices').catch(() => []),
-    all('invoices').catch(() => []),
   ]);
+  const rides = perDay(data.rides);   // één regel per dag, ook met meerdere bronnen
 
   const body = container.querySelector('#stats-body');
   const cutoff = getCutoff(period);
@@ -40,14 +41,14 @@ export async function render(container) {
   body.innerHTML =
     renderInkomenHero(rides, cutoff, period) +
     `<div class="stats-section-wrap" style="--i:1" id="stats-months"></div>` +
-    renderNettoMarge(rides, purchases) +
+    renderNettoMarge(data) +
     renderWeekdayStats(rides, cutoff) +
     renderKoranRing(hizbLog) +
     renderArabicMastery(cards) +
     renderTakenDonut(todos, cutoff) +
     renderActivityGrid(rides);
 
-  mountMonthOverview(body.querySelector('#stats-months'), { rides, invoices });
+  mountMonthOverview(body.querySelector('#stats-months'), data);
   // Vanuit Taxi → "Per maand vergelijken": direct naar het maandoverzicht
   if (window.__statsFocus === 'months') {
     window.__statsFocus = null;
@@ -488,21 +489,18 @@ function renderTakenDonut(todos, cutoff) {
 
 // ── NETTO MARGE ───────────────────────────────────────────────────────────────
 
-function renderNettoMarge(rides, purchases) {
-  const now = new Date();
-  const months = [];
-  for (let i = 11; i >= 0; i--) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-    const label = d.toLocaleDateString('nl-NL', { month: 'short' });
-    const income = rides.filter(r => r.date && r.date.startsWith(key)).reduce((s, r) => s + (r.amount || 0), 0);
-    const costs  = purchases.filter(p => p.date && p.date.startsWith(key)).reduce((s, p) => s + (p.amount || 0), 0);
-    months.push({ label, income, costs, netto: income - costs });
-  }
+// Omzet en kosten volgens de boeken (excl. btw), laatste 12 maanden
+function renderNettoMarge(data) {
+  const now = new Date(), perYear = new Map();
+  const book = (y) => { if (!perYear.has(y)) perYear.set(y, monthly(buildLedger(data, y))); return perYear.get(y); };
+  const months = Array.from({ length: 12 }, (_, i) => {
+    const d = new Date(now.getFullYear(), now.getMonth() - 11 + i, 1), M = book(d.getFullYear()), m = d.getMonth();
+    return { label: d.toLocaleDateString('nl-NL', { month: 'short' }), income: M.omzet[m], costs: M.kosten[m], netto: M.resultaat[m] };
+  });
 
   if (!months.some(m => m.income > 0 || m.costs > 0)) return '';
 
-  const maxVal = Math.max(...months.map(m => m.income), 1);
+  const maxVal = Math.max(...months.flatMap(m => [m.income, m.costs]), 1);
   const totInc  = months.reduce((s, m) => s + m.income, 0);
   const totNetto = months.reduce((s, m) => s + m.netto, 0);
   const margin  = totInc > 0 ? Math.round(totNetto / totInc * 100) : 0;
@@ -510,15 +508,15 @@ function renderNettoMarge(rides, purchases) {
   return `
     <div class="stats-section-wrap" style="--i:1">
       <div class="stats-card">
-        <div class="stats-card-title">Netto marge — 12 maanden</div>
+        <div class="stats-card-title">Winst, laatste 12 maanden</div>
         <div class="shero-grid" style="margin-bottom:16px">
           <div class="shero-metric">
             <div class="shero-metric-val" data-count="${Math.round(totInc)}" data-money>${fmtMoney(Math.round(totInc))}</div>
-            <div class="shero-metric-lbl">Totaal inkomen</div>
+            <div class="shero-metric-lbl">Omzet excl. btw</div>
           </div>
           <div class="shero-metric">
             <div class="shero-metric-val" data-count="${Math.round(totNetto)}" data-money>${fmtMoney(Math.round(totNetto))}</div>
-            <div class="shero-metric-lbl">Netto over</div>
+            <div class="shero-metric-lbl">Winst vóór belasting</div>
           </div>
           <div class="shero-metric">
             <div class="shero-metric-val plain">${margin}%</div>
@@ -529,7 +527,7 @@ function renderNettoMarge(rides, purchases) {
           ${months.map((m, i) => {
             const incH = Math.round(m.income / maxVal * 100);
             const cosH = Math.round(m.costs  / maxVal * 100);
-            return `<div class="nbc-col" title="${m.label}: ${fmtMoney(m.income, true)} inkomen · ${fmtMoney(m.costs, true)} kosten · netto ${fmtMoney(m.netto, true)}">
+            return `<div class="nbc-col" title="${m.label}: ${fmtMoney(m.income, true)} omzet · ${fmtMoney(m.costs, true)} kosten · winst ${fmtMoney(m.netto, true)}">
               <div class="nbc-bar-wrap">
                 <div class="nbc-inc" style="--h:${incH}%;--i:${i}"></div>
                 ${m.costs > 0 ? `<div class="nbc-cost" style="--h:${cosH}%;--i:${i}"></div>` : ''}
@@ -539,7 +537,7 @@ function renderNettoMarge(rides, purchases) {
           }).join('')}
         </div>
         <div class="nbc-legend">
-          <span class="nbc-dot inc"></span><span class="nbc-leg">Inkomen</span>
+          <span class="nbc-dot inc"></span><span class="nbc-leg">Omzet</span>
           <span class="nbc-dot cost"></span><span class="nbc-leg">Kosten</span>
         </div>
       </div>

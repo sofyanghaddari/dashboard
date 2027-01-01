@@ -19,7 +19,7 @@
     {
       "name": "Inkomen noteren",
       "short_name": "Inkomen",
-      "description": "Snel inkomen vandaag toevoegen",
+      "description": "Inkomen van vandaag per bron invullen",
       "url": "./#taxi",
       "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192" }]
     },

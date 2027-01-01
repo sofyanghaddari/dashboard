@@ -1,5 +1,5 @@
 const DB_NAME = 'dashboard';
-const DB_VERSION = 8;
+const DB_VERSION = 9;
 const STORES = {
   rides:             { keyPath: 'id',   indexes: [['date', 'date']] },
   expenses:          { keyPath: 'id',   indexes: [['date', 'date']] },
@@ -19,6 +19,11 @@ const STORES = {
   taxi_expenses:     { keyPath: 'id' },
   agenda_events:     { keyPath: 'id',   indexes: [['date', 'date']] },
   grammar_topics:    { keyPath: 'id' },
+  // Boekjaar-instellingen, btw-aangiftes, platform-afrekeningen en dag-uren/km
+  // (id-prefix: fy- / btw- / stmt- / day-) — zie js/ledger.js
+  books:             { keyPath: 'id' },
+  // Verwijder-markeringen zodat een verwijderd item niet via sync terugkomt
+  deletions:         { keyPath: 'id' },
 };
 
 // Eén bron van waarheid voor alle store-namen (sync, backup, export).
@@ -40,8 +45,13 @@ export function openDB() {
         }
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      // Andere tab wil upgraden → verbinding loslaten, anders blijft die hangen
+      db.onversionchange = () => { db.close(); _dbPromise = null; };
+      resolve(db);
+    };
+    req.onerror = () => { _dbPromise = null; reject(req.error); };
   });
   return _dbPromise;
 }
@@ -79,6 +89,13 @@ export async function put(store, value) {
     throw e;
   }
 }
+// Schrijven zónder nieuwe tijdstempel: alleen voor sync-merge, zodat de
+// oorspronkelijke _updatedAt (en dus "nieuwste wint") bewaard blijft.
+export async function putRaw(store, value) {
+  const res = await p((await tx(store, 'readwrite')).put(value));
+  fireWrite();
+  return res;
+}
 export async function add(store, value) {
   const v = injectUpdatedAt(value);
   try {
@@ -91,10 +108,23 @@ export async function add(store, value) {
   }
 }
 export async function get(store, key)   { return p((await tx(store)).get(key)); }
-export async function del(store, key)   {
-  const res = await p((await tx(store, 'readwrite')).delete(key));
+export async function del(store, key) {
+  // Item + verwijder-markering in één transactie
+  const db = await openDB();
+  await new Promise((resolve, reject) => {
+    const t = db.transaction([store, 'deletions'], 'readwrite');
+    t.objectStore(store).delete(key);
+    const ts = Date.now();
+    t.objectStore('deletions').put({ id: `${store}:${key}`, ts, _updatedAt: ts });
+    t.oncomplete = () => resolve();
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error);
+  });
   fireWrite();
-  return res;
+}
+// Verwijderen zonder markering (alleen voor sync-merge)
+export async function delRaw(store, key) {
+  return p((await tx(store, 'readwrite')).delete(key));
 }
 export async function all(store)        { return p((await tx(store)).getAll()); }
 export async function clear(store)      {

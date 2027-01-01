@@ -12,10 +12,11 @@ Lokaal: `/Users/soef/claude code`
 ## Stack
 
 - Vanilla HTML/CSS/JavaScript (ES modules), geen build
-- IndexedDB voor data (DB_VERSION=8), localStorage voor settings
-- Service worker voor offline + caching (CACHE versie bumpen bij wijzigingen, huidig: **v179** — bump óók `APP_VERSION` in `js/components/settings.js`)
+- IndexedDB voor data (DB_VERSION=9), localStorage voor settings
+- Service worker voor offline + caching (CACHE versie bumpen bij wijzigingen, huidig: **v180** — bump óók `APP_VERSION` in `js/components/settings.js`)
 - pdf.js (CDN) wordt **lazy** geladen, alléén bij PDF-import in Arabisch (`loadPdfJs()` in `js/modules/arabic.js`) — niet meer in index.html
-- jsPDF (CDN) wordt **lazy** geladen door `js/modules/boekhouding.js` voor factuur-PDF generatie
+- jsPDF is lokaal gevendord (`js/vendor/jspdf.umd.min.js`, in SW-cache) en wordt **lazy** geladen via `loadJsPdf()` in `js/pdf-kit.js` (facturen + rapporten, werkt offline)
+- Excel-bestanden worden zelf opgebouwd in `js/xlsx.js` (OOXML + zip, geen library)
 - Tesseract.js v5 (CDN) wordt **lazy** geladen door `js/receipt-ocr.js` voor bonnetje-OCR — worker hergebruikt
 - Google Identity Services (GSI) wordt **lazy** geladen door `js/gmail.js` voor Gmail OAuth
 - Web App Manifest met shortcuts voor installeerbaarheid
@@ -42,7 +43,7 @@ Lokaal: `/Users/soef/claude code`
 ## Modules (10 tabs)
 
 1. **🏠 Dashboard** — begroetingskaart met dag/nacht-lucht + kleine vandaag/maand/hizb-stats (tel-animaties, % van doel), **"Vandaag"-paneel** (`js/today-panel.js`, ná de Hadith/Woord-van-de-dag) dat taken-van-vandaag (deadline vandaag + achterstallig + open hoge-prio zonder datum) én agenda-afspraken van vandaag bundelt — met snel toevoegen (NL-parser, tijd optioneel) en afvinken van zowel taken als afspraken (verving de oude "Prioriteiten"-kaart), quick-actions (Inkomen/Taken/Koran/Arabisch met statussubtekst incl. streak), weer-radar Amsterdam, kalender+jaaroverzicht, patroon-insights, **Hadith- en Woord-van-de-dag met ‹ › dag-navigatie (vorige dagen herhalen) + 🔊 voorlees-knop** (hadith in Arabisch via `speechSynthesis` ar-SA, woord in NL nl-NL), spaardoelen-kaart, gewoontes-vandaag, empty CTA. **Géén** inkomen-hero of maandoverzicht-kaart meer (staan in Taxi-overzicht) — v137 ontdubbeld
-2. **🚖 Taxi** — vereenvoudigd: alleen "+ Inkomen vandaag noteren" + maandkalender-grid waarop je per dag retroactief inkomen invult (klik dag → modal met items + add), CSV-export, jaarverloop bar-chart. **Geen** shift-tracker, source-breakdown, uitgaven of belasting-reserve meer
+2. **🚖 Inkomen** (`taxi.js`, route blijft `taxi`) — drie tabs: **Overzicht** (Cabman-meter, dag-/maanddoel, inkomen per bron, "Overgehouden in <maand>"), **Per dag** (kalender met kleurstreep per bron + jaarverloop), **Kosten** (zelfde scherm als Boekhouding → Kosten). Dag aantikken of "Inkomen noteren" opent het **dagscherm** (`js/day-sheet.js`): per bron een bedrag (Uber, Bolt, NS vervoer, Schiphol ritten, Loondienst, Adab moves, Cash ritten, Overige ritten), details (commissie, fooi, factuur-vlag, notitie), gewerkte uren en zakelijke km, dag vooruit/achteruit
 3. **🕌 Geloof** (`geloof.js`) — wrapper met drie sub-tabs:
    - **📖 Koran** sub-tab: dagelijkse hizb afvinken + streak + 30-dagen grid + streak-repair (1× per maand gemiste dag goedmaken) + reminder-instellingen
    - **📚 Arabisch** sub-tab: SRS (SM-2 lite) met 4 knoppen, CSV-import (Anki tab/comma), sessies, kaarten-overzicht met search
@@ -53,7 +54,9 @@ Lokaal: `/Users/soef/claude code`
 6. **📝 Notities** — notities + ideeën sub-tabs, lichte markdown
 7. **🗓 Week** (`agenda.js`) — week-tijdrooster 06:00–24:00, dag-selector met dag-inkomen, blokken per categorie; tik een leeg tijdvak om te plannen (werkt op mobiel, geen hover nodig). Events in IndexedDB-store `agenda_events` (eenmalige migratie vanuit localStorage)
 8. **📊 Stats** (`stats.js`) — inkomen-inzichten met 7d/30d/90d/Alles filter, totalen + per-week bar-chart (WIP, serif titel). Direct onder de hero het **Maandoverzicht** (`js/month-overview.js`, v177): inkomen per maand/jaar met jaar-chips + "Alle jaren", bron-chips (Alles/Taxi/Adab/Olijf), vergelijken en CSV
-9. **🧾 Boekhouding** (`boekhouding.js`) — volledig boekhoudprogramma Moneybird-stijl:
+9. **🧾 Boekhouding** (`boekhouding.js` = schil + facturen + klanten, `js/books-views.js` = de overige schermen) — volledig boekhoudprogramma, per **boekjaar** (‹ 2027 ›), tabs Overzicht / Inkomen / Kosten / Facturen / Btw / Winst / Kilometers / Klanten, knop **Exporteren**:
+   - **Alle cijfers komen uit `js/ledger.js`** (`buildLedger(data, jaar)`): dagregistratie, maandafrekeningen Uber/Bolt, verkoopfacturen, kosten, vaste lasten, afschrijving en km. Schermen, Excel en pdf rekenen dus altijd hetzelfde. Fiscale cijfers per jaar staan in `js/fiscal.js`
+   - **Creditfacturen** i.p.v. verwijderen (nummering blijft doorlopend)
    - **Verkoopfacturen:** maak + verstuur facturen (Taxi-administratie of Olijfolie-bedrijf), PDF-generatie via jsPDF, HTML-print versie
    - **Gmail-verzending:** OAuth2 via Google Identity Services, PDF als bijlage, CC-veld, "Stuur kopie naar mezelf" toggle (default ON → kopie naar sofyanghaddari@gmail.com)
    - **CRITICAL:** NOOIT automatisch mailen — alleen na expliciete klik op "Versturen" knop
@@ -131,13 +134,13 @@ Lokaal: `/Users/soef/claude code`
 ```
 index.html                       — html shell + splash + offline-banner
 manifest.json                    — PWA manifest + shortcuts
-service-worker.js                — bump CACHE bij wijzigingen (huidig: v179)
+service-worker.js                — bump CACHE bij wijzigingen (huidig: v180)
 CLAUDE.md                        — dit bestand
 css/styles.css                   — alle CSS, inclusief preset-themes
 js/
   app.js                         — bootstrap + wiring
   router.js                      — tab navigation + staggerIn na render
-  db.js                          — IndexedDB wrapper (DB_VERSION=7) met _updatedAt injection + onWrite callback + STORE_NAMES (één bron van waarheid voor sync/backup/export)
+  db.js                          — IndexedDB wrapper (DB_VERSION=9) met _updatedAt injection + onWrite callback + STORE_NAMES (één bron van waarheid voor sync/backup/export)
   utils.js                       — uid/fmtMoney/ymd/startOfWeek/parseAmount etc
   settings.js                    — localStorage helpers met defaults
   theme.js                       — dark/light/auto + accent + preset + density
@@ -161,7 +164,17 @@ js/
   auto-realtime-sync.js          — push 8s na write + push/pull op visibility
   auto-export.js                 — wekelijkse JSON auto-download
   export-ical.js                 — iCal generator
-  pdf-export.js                  — PDF maandoverzicht print-venster
+  fiscal.js                      — fiscale cijfers per jaar (box 1, kortingen, aftrek, Zvw, KIA, km) + estimateTax(). ELK JAAR NIEUWE CIJFERS TOEVOEGEN
+  ledger.js                      — het grootboek: bronnen (CHANNELS), kostensoorten (CATS), buildLedger(), vatReturn(), profitLoss(), monthly(), audit(), cashMonth()
+  books-data.js                  — loadBooks(): alles wat ledger.js nodig heeft uit IndexedDB
+  books-views.js / books-ui.js   — schermen van Boekhouding + grafiek- en lijstbouwstenen
+  books-report.js                — pdf-rapport (maand/kwartaal/jaar)
+  books-workbook.js / xlsx.js    — Excel-werkmap met tabbladen en formules + eigen xlsx-schrijver
+  export-sheet.js                — openExport({kind, year, index, format}): kies periode + Excel of pdf, daarna delen/opslaan
+  day-sheet.js                   — openDaySheet(dag): inkomen per bron invullen
+  costs.js                       — openCostSheet(), openFixedSheet(), bookFixed()
+  company.js                     — ADMINS (Taxi/Olijf/Adab) + VAT_NOTES
+  pdf-kit.js                     — jsPDF laden, pdfText(), logo, shareFile()
   insights.js                    — patroon-detectie + goal-feasibility + trajectory SVG path
   crypto.js                      — AES-GCM + PBKDF2
   haptic.js                      — vibration + autoHaptic op alle .btn/.tab clicks
@@ -179,7 +192,7 @@ js/
   push.js                        — web-push subscription + push-config gist (refreshPushConfig)
   qibla.js                       — qibla-kaart dashboard + volledig kompas-modal
   today-panel.js                 — "Vandaag"-paneel (taken + agenda) op dashboard
-  month-overview.js              — Maandoverzicht in Stats: mountMonthOverview(mount, {rides, invoices}) — inkomen per maand/jaar, vergelijken, CSV
+  month-overview.js              — Maandoverzicht in Stats: mountMonthOverview(mount, data van loadBooks()) — inkomen per maand/jaar per bron, vergelijken
   markitdown.js                  — document→Markdown import voor Notities (lokale MarkItDown-server, valt terug op pdf.js/mammoth/Tesseract via CDN)
   modules/
     dashboard.js                 — home view, hero, weer, alles aggregatie
@@ -200,7 +213,7 @@ js/
     hizbs.js                     — hizb-indeling (koran voortgangskaart)
   components/
     modal.js                     — basis modal met × close button
-    settings.js                  — ⚙️ modal (groot, alle settings), APP_VERSION = v179
+    settings.js                  — ⚙️ modal (groot, alle settings), APP_VERSION = v180
     toast.js                     — ok/err/info popup
     celebrate.js                 — confetti + popups
     swipe.js                     — swipe-to-delete on list items
@@ -218,11 +231,13 @@ docs/superpowers/
   plans/2026-06-04-personal-dashboard.md
 ```
 
-## IndexedDB stores (v8)
+## IndexedDB stores (v9)
 
 Elke schrijfactie krijgt automatisch `_updatedAt: Date.now()` voor merge-resolution.
 
-- `rides`: { id, date (ISO), amount, source ('daily'), km?, note? }
+- `rides`: { id (`inc-<dag>-<bron>`), date (ISO), amount, source ('daily'), **channel** ('uber'|'bolt'|'ns'|'schiphol'|'loon'|'adab'|'cash'|'overig'; ontbreekt = oud dagtotaal), commission?, tips?, gross?, tax?, invoiced?, note? } — **meerdere records per dag**; reken je per dag, gebruik dan `perDay()`/`byDay()` uit ledger.js
+- `books`: id-prefix `fy-<jaar>` (boekjaar-instellingen: auto, uren, kmstand), `btw-<jaar>-<kw>` (ingediende aangifte), `stmt-<bron>-<jjjj-mm>` (maandafrekening Uber/Bolt: bruto, commissie, fooi), `day-<dag>` (uren + zakelijke km)
+- `deletions`: { id (`store:key`), ts } — verwijder-markeringen, zodat sync verwijderde items niet terughaalt
 - `expenses`: { id, date, amount, category, note? } — UI verborgen
 - `hizb_log`: { date (YYYY-MM-DD), completed, repaired? }
 - `cards`: { id, front, back, note, interval, ease, repetitions, dueDate, createdAt }
@@ -237,7 +252,7 @@ Elke schrijfactie krijgt automatisch `_updatedAt: Date.now()` voor merge-resolut
 - `purchase_invoices`: { id, adminId, vendor, date, amount, vatRate, vatAmount, category, note?, receiptText? } — inkoop/bonnetjes
 - `km_log`: { id, date, from, to, km, purpose, adminId } — km-registratie
 - `clients`: { id, adminId, name, email, phone?, address?, city?, kvk?, btw?, iban?, bic? } — klantenbeheer
-- `taxi_expenses`: { id, name, amount, frequency ('monthly'|'weekly'|'eenmalig'), date?, note? } — taxikosten (vaste lasten + eenmalig geboekte kosten)
+- `taxi_expenses`: { id, name, amount, frequency ('monthly'|'weekly'|'eenmalig'), date?, note? } — vaste lasten; oude 'eenmalig'-posten tellen mee als kosten. **Nieuwe kosten gaan altijd naar `purchase_invoices`**
 - `agenda_events`: { id, date, hour, minute, duration, title, cat, done? } — Week-tab afspraken (gemigreerd uit localStorage)
 - `grammar_topics`: { id, titelAr, titelNl, uitleg{regel, puntenNl[], puntenAr[]}, voorbeeldzinnen[{id, zin, vertaling, i3rab[{woord, analyse}]}], status ('nieuw'|'bezig'|'beheerst'), srs{stap, laatsteHerhaling, volgendeHerhaling}, foutgeschiedenis[{datum, oefentype, fouttype, zinId}], bron, createdAt } — Stof-module
 
@@ -311,6 +326,16 @@ Elke schrijfactie krijgt automatisch `_updatedAt: Date.now()` voor merge-resolut
 - **Merge logic:** universal `_updatedAt` first, dan per-store fallback (cards: repetitions hoger wint, goals: progress hoger wint, pots: current hoger wint, todos: done wint van niet-done)
 
 ## Recente beslissingen (chronologisch, meest recent boven)
+
++48. **📒 Boekhouding 2027 v180 (1 jan 2027):** grote update op verzoek van user ("compleet boekhoudprogramma, inkomen per bron, nette exports, 2027 goed beginnen").
+   - **Fout van v179 en ouder:** btw-aangifte en W&V telden alléén facturen; het dagelijkse taxi-inkomen ontbrak → btw véél te laag. Nu één grootboek (`ledger.js`) voor schermen, Excel, pdf, Stats en jaaroverzicht. **Reken nooit meer zelf btw/omzet uit in een scherm — gebruik ledger.js.**
+   - **Inkomen per bron** via het dagscherm; oude dagtotalen zonder bron blijven staan en zijn met één tik toe te wijzen. "Hier stuur ik een factuur voor" → factuur telt als omzet, dagregel niet (geen dubbeltelling). Loondienst is géén omzet (apart, telt wel in de belastingschatting).
+   - **Uber/Bolt:** je vult per dag de uitbetaling in, maar btw gaat over de **brutorit**. Daarom per maand de afrekening invullen (bruto, commissie, fooi) bij Boekhouding → Inkomen; die vervangt de dagbedragen in omzet en btw. Commissie = kosten met 21% voorbelasting. Ontbreekt de afrekening, dan waarschuwt de controle.
+   - **Btw:** rubrieken 1a/1b/1e/4b/5b in hele euro's, deadline = laatste dag van de maand ná het kwartaal, "ingediend" vastleggen en daarna verschil tonen. **Winst:** auto van de zaak óf km-vergoeding (nooit allebei), afschrijving vanaf € 450, horeca 80%, boetes niet aftrekbaar, belastingschatting incl. loondienst.
+   - **Export:** pdf-rapport + Excel-werkmap met formules i.p.v. CSV (`openExport()`); `js/pdf-export.js` en alle CSV-code van het inkomen zijn weg. "Maandrapport klaarzetten" opent begin van de maand het exportscherm, niets gaat automatisch weg.
+   - **Overig:** creditfacturen, factuurnummer volgt het jaar van de factuurdatum, `parseAmount('1.250,50')` klopt nu, verwijderen blijft verwijderd na sync (tombstones), SW-update herlaadt niet meer midden in een invoerscherm, ⌘K kent "btw", "kosten", "export".
+   - **Ieder jaar in januari:** nieuwe cijfers in `FISCAL` (`js/fiscal.js`) zetten en controleren bij belastingdienst.nl. De KIA-tabel 2027 is nog die van 2026 (voorlopig).
+   - **Tests:** `TZ=Europe/Amsterdam node tests/ledger.test.mjs` en `node tests/utils.test.mjs`. Draai ze na elke wijziging in ledger.js, fiscal.js of utils.js.
 
 +47. **📷 Klant uit foto v179 (8 nov 2026):** op verzoek van user (krijgt klantgegevens vaak als foto/screenshot, bv. visitekaartje-achtig blok met naam/adres/btw/KvK/tel/mail/IBAN/BIC).
    - **Knop "Klant uit foto / screenshot"** in Klanten → "+ Klant" (boven het Snel-invullen-veld) én **"Klant uit foto"** naast "Opgeslagen klant" in het factuurformulier. `bindClientPhoto()` in `boekhouding.js`: kies foto/camera (`accept="image/*"`) óf **plak een gekopieerde afbeelding** in het plakveld → `ocrImage()` (Tesseract, lazy, gratis, geen API) → `cleanOcrText()` (ruisregels weg) → bestaande `parseClientText()` → velden gevuld + goud gemarkeerd (`.bk-field-filled`). Ruwe OCR-tekst blijft zichtbaar/bewerkbaar in het plakveld (bewerken = opnieuw parsen).
@@ -592,9 +617,6 @@ Elke schrijfactie krijgt automatisch `_updatedAt: Date.now()` voor merge-resolut
 - **Multi-device QR-sync** — GitHub-Gist sync biedt al cross-device
 - **Pomodoro** — user wilde 'm uiteindelijk niet
 - **Shift-tracker** — user wilde 'm uiteindelijk niet
-- **Belasting-reservering** — user wilde 'm uiteindelijk niet
-- **Uitgaven UI** — user wilde alleen inkomen noteren (los van Boekhouding)
-- **Source-breakdown (Uber/Bolt/WhatsApp)** — user wilde simpeler
 
 ## User context
 
@@ -618,7 +640,7 @@ Bij nieuwe sessie:
 4. Test in browser via `python3 -m http.server 8000` of gewoon GitHub Pages
 5. Push naar main → auto-deploy
 6. Werk altijd in Nederlands tegen de user
-7. Respecteer dat user géén shift-tracker, pomodoro, uitgaven of belasting-features wil terug
+7. Respecteer dat user géén shift-tracker of pomodoro terug wil (kosten, btw en belasting horen sinds v180 wél in Boekhouding)
 8. **Verificeer API methode-namen zelf voor implementatie** — niet laten falen op simpele typo's (bv. `requestAccessToken()` niet `requestToken()`)
 
 ## Veelvoorkomende user-vragen

@@ -1,8 +1,4 @@
-const CACHE = 'dashboard-v179';
-
-
-
-
+const CACHE = 'dashboard-v180';
 
 const ASSETS = [
   './',
@@ -47,7 +43,6 @@ const ASSETS = [
   './js/components/sync-pill.js',
   './js/auto-realtime-sync.js',
   './js/auto-export.js',
-  './js/pdf-export.js',
   './js/components/weekly-review.js',
   './js/components/modal.js',
   './js/components/settings.js',
@@ -69,6 +64,20 @@ const ASSETS = [
   './js/modules/todo.js',
   './js/modules/notes.js',
   './js/modules/boekhouding.js',
+  './js/fiscal.js',
+  './js/ledger.js',
+  './js/books-data.js',
+  './js/books-ui.js',
+  './js/books-views.js',
+  './js/books-report.js',
+  './js/books-workbook.js',
+  './js/xlsx.js',
+  './js/pdf-kit.js',
+  './js/company.js',
+  './js/costs.js',
+  './js/day-sheet.js',
+  './js/export-sheet.js',
+  './js/vendor/jspdf.umd.min.js',
   './js/invoice-nlp.js',
   './js/gmail.js',
   './js/sepa-qr.js',

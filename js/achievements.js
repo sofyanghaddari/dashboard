@@ -1,3 +1,4 @@
+import { perDay } from './ledger.js';
 import { all } from './db.js';
 import { ymd } from './utils.js';
 
@@ -17,10 +18,11 @@ export const BADGES = [
 ];
 
 export async function computeEarnedBadges() {
-  const [rides, hizb, cards, goals] = await Promise.all([
+  const [allRides, hizb, cards, goals] = await Promise.all([
     all('rides'), all('hizb_log'), all('cards'), all('goals'),
   ]);
   const earned = new Set();
+  const rides = perDay(allRides);   // gewerkte dagen; meerdere bronnen op één dag tellen één keer
   if (rides.length >= 1) earned.add('first-ride');
   if (rides.length >= 10) earned.add('rides-10');
   if (rides.length >= 50) earned.add('rides-50');

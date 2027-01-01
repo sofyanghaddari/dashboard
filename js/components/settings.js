@@ -10,7 +10,6 @@ import { exportICal } from '../export-ical.js';
 import { setupGithub, syncUp, syncDown, syncMerge, getSyncStatus, listVersions, createSecondaryGist, removeGist, emailGistLink, findMyGists, useExistingGist } from '../github-sync.js';
 import { isLockEnabled, setPin, clearUnlock } from '../lock.js';
 import { biometricAvailable, platformAuthenticatorAvailable, registerBiometric, isBiometricEnabled, disableBiometric } from '../biometric.js';
-import { exportMonthPDF } from '../pdf-export.js';
 import { openWeeklyReview } from './weekly-review.js';
 import { getCustomShame, setCustomShame, customMascot, setCustomMascot } from '../mascot.js';
 import { getArabicSettings, saveArabicSettings, resetAllProgress as resetArabicProgress, DEFAULT_ARABIC_SETTINGS } from '../modules/arabic-srs.js';
@@ -114,7 +113,7 @@ export async function openVersionPicker() {
   }
 }
 
-const APP_VERSION = 'v179';
+const APP_VERSION = 'v180';
 
 // Onthoud binnen de sessie welke settings-tab open stond
 let _lastSettingsTab = 'profiel';
@@ -651,7 +650,7 @@ export async function openSettings(onClose) {
               <div class="settings-row-title">Exporteer als JSON</div>
               <div class="settings-row-sub muted">Volledige lokale backup van alle data</div>
             </div>
-            <button type="button" class="btn secondary" id="export-data" style="flex-shrink:0">Exporteer</button>
+            <button type="button" class="btn secondary" id="export-data" style="flex-shrink:0">Openen</button>
           </div>
           <div class="settings-row">
             <div class="settings-row-main">
@@ -672,15 +671,15 @@ export async function openSettings(onClose) {
         <div class="settings-group">
           <div class="settings-row">
             <div class="settings-row-main">
-              <div class="settings-row-title">PDF maandoverzicht</div>
-              <div class="settings-row-sub muted">Printbaar overzicht voor boekhouder of administratie</div>
+              <div class="settings-row-title">Administratie exporteren</div>
+              <div class="settings-row-sub muted">Maand, kwartaal of jaar als pdf-rapport of Excel-map</div>
             </div>
             <button type="button" class="btn secondary" id="export-pdf" style="flex-shrink:0">Exporteer</button>
           </div>
           <label class="settings-row" style="text-transform:none">
             <div class="settings-row-main">
-              <div class="settings-row-title">Auto-PDF maandelijks</div>
-              <div class="settings-row-sub muted">Elke 1e van de maand automatisch maandoverzicht openen</div>
+              <div class="settings-row-title">Maandrapport klaarzetten</div>
+              <div class="settings-row-sub muted">Begin van de maand staat het rapport van vorige maand voor je klaar</div>
             </div>
             <span class="ios-switch"><input type="checkbox" id="set-auto-pdf" ${getSetting('autoPdf')==='1'?'checked':''} /><span></span></span>
           </label>
@@ -1169,7 +1168,7 @@ export async function openSettings(onClose) {
     catch (e) { err(e.message); }
   };
   backdrop.querySelector('#print-page').onclick = () => { close(); setTimeout(() => window.print(), 200); };
-  backdrop.querySelector('#export-pdf').onclick = () => { close(); exportMonthPDF(); };
+  backdrop.querySelector('#export-pdf').onclick = async () => { close(); (await import('../export-sheet.js')).openExport(); };
   backdrop.querySelector('#set-auto-export').onchange = (e) => setSetting('autoExport', e.target.checked ? '1' : '0');
   backdrop.querySelector('#set-auto-pdf').onchange = (e) => setSetting('autoPdf', e.target.checked ? '1' : '0');
 
